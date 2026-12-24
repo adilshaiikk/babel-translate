@@ -139,6 +139,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const micBtn = document.getElementById("mic-btn");
   const clearBtn = document.getElementById("clear-btn");
   const historyListEl = document.getElementById("history-list");
+  const exportHistoryBtn = document.getElementById("export-history-btn");
   const clearHistoryBtn = document.getElementById("clear-history-btn");
   const charCountEl = document.getElementById("char-count");
   const statusEl = document.getElementById("status-msg") || document.getElementById("translation-status");
@@ -234,9 +235,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const translated = gData[0].map((chunk) => (Array.isArray(chunk) && chunk[0] ? chunk[0] : "")).join("");
         if (translated) {
           targetTextEl.value = translated;
-          setStatus("Translated via Google Translate");
+          setStatus("Source: Google GTX (High confidence)");
           if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
-          saveHistory({ src, tgt, source: text, target: translated, ts: Date.now() });
+          saveHistory({ src, tgt, source: text, target: translated, engine: "Google GTX", ts: Date.now() });
           return;
         }
       }
@@ -251,16 +252,16 @@ document.addEventListener("DOMContentLoaded", () => {
         if (data && data.responseData && data.responseData.translatedText) {
           const translated = data.responseData.translatedText;
           targetTextEl.value = translated;
-          setStatus("Translated via MyMemory");
+          setStatus("Source: MyMemory (Standard confidence)");
           if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
-          saveHistory({ src, tgt, source: text, target: translated, ts: Date.now() });
+          saveHistory({ src, tgt, source: text, target: translated, engine: "MyMemory", ts: Date.now() });
           return;
         }
         throw new Error("Invalid MyMemory response");
       } catch {
         const fallback = offlineFallback(text, src, tgt);
         targetTextEl.value = fallback;
-        setStatus("Offline fallback used (network unavailable)");
+        setStatus("Source: Offline Fallback (Phrasebook / Low confidence)");
         if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
       }
     }
@@ -641,6 +642,22 @@ document.addEventListener("DOMContentLoaded", () => {
       closePalette();
     }
   });
+
+  if (exportHistoryBtn) {
+    exportHistoryBtn.addEventListener("click", () => {
+      const history = getHistory();
+      const blob = new Blob([JSON.stringify(history, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "babel-translate-history.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatus("Exported translation history as JSON");
+    });
+  }
 
   if (clearHistoryBtn) {
     clearHistoryBtn.addEventListener("click", () => {

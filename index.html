@@ -192,7 +192,10 @@
       <aside class="history-panel glass-panel" aria-label="Translation History">
         <div class="history-header">
           <h2 class="history-title">TRANSLATION LOG</h2>
-          <button type="button" id="clear-history-btn" class="btn-ghost btn-sm">Clear</button>
+          <div class="history-actions">
+            <button type="button" id="export-history-btn" class="btn-ghost btn-sm">Export JSON</button>
+            <button type="button" id="clear-history-btn" class="btn-ghost btn-sm">Clear</button>
+          </div>
         </div>
         <ul id="history-list" class="history-list">
           <li class="history-empty">No recent translations yet.</li>
