@@ -294,6 +294,18 @@ function chunkText(text, maxChars = GOOGLE_CHUNK_SIZE) {
       }
     }
 
+    // Never split between a UTF-16 high surrogate (0xD800..0xDBFF) and low surrogate (0xDC00..0xDFFF)
+    if (splitIdx > 0 && splitIdx < remaining.length) {
+      const code = remaining.charCodeAt(splitIdx);
+      const prevCode = remaining.charCodeAt(splitIdx - 1);
+      if (code >= 0xDC00 && code <= 0xDFFF && prevCode >= 0xD800 && prevCode <= 0xDBFF) {
+        splitIdx -= 1;
+      }
+    }
+    if (splitIdx === 0) {
+      splitIdx = Math.min(remaining.length, 2);
+    }
+
     chunks.push(remaining.slice(0, splitIdx));
     remaining = remaining.slice(splitIdx);
   }
@@ -821,7 +833,8 @@ if (typeof document !== "undefined") {
 
     function getHistory() {
       try {
-        return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+        const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+        return Array.isArray(parsed) ? parsed : [];
       } catch {
         return [];
       }
@@ -1127,7 +1140,7 @@ if (typeof document !== "undefined") {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         setBannerStatus(`Exported ${base}.${tgt}.${ext} with timestamps preserved.`, "ok");
       });
     }
@@ -1227,7 +1240,7 @@ if (typeof document !== "undefined") {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         setBannerStatus("Exported translation history as JSON.", "ok");
       });
     }

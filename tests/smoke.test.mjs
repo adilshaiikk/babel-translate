@@ -317,3 +317,42 @@ test("SRT and VTT round-trip preserves cue IDs, timestamps, and settings", () =>
   assert.equal(parsedShort.cues.length, 1);
   assert.equal(parsedShort.cues[0].start, "0:00:01,000");
 });
+
+test("chunkText never splits UTF-16 surrogate pairs and every chunk passes encodeURIComponent", () => {
+  const input = "a" + "🚀".repeat(800);
+  const chunks = app.chunkText(input, 1500);
+  assert.ok(chunks.length >= 2);
+  assert.equal(chunks.join(""), input);
+
+  for (const chunk of chunks) {
+    assert.ok(chunk.length > 0);
+    // encodeURIComponent throws URIError on any lone surrogate
+    assert.doesNotThrow(() => encodeURIComponent(chunk));
+    for (let i = 0; i < chunk.length; i++) {
+      const code = chunk.charCodeAt(i);
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        const next = chunk.charCodeAt(i + 1);
+        assert.ok(next >= 0xDC00 && next <= 0xDFFF, "High surrogate must be followed by low surrogate");
+        i++;
+      } else {
+        assert.ok(code < 0xDC00 || code > 0xDFFF, "Unexpected lone low surrogate");
+      }
+    }
+  }
+});
+
+test("accessible labels, deferred URL revocation, and getHistory array guard are present", () => {
+  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(root, "app.js"), "utf8");
+
+  assert.match(html, /for="source-text"/);
+  assert.match(html, /id="source-text"[\s\S]*?aria-label=/);
+  assert.match(html, /for="target-text"/);
+  assert.match(html, /id="target-text"[\s\S]*?aria-label=/);
+  assert.match(html, /for="palette-search"/);
+  assert.match(html, /id="palette-search"[\s\S]*?aria-label=/);
+
+  const deferredMatches = js.match(/setTimeout\(\(\)\s*=>\s*URL\.revokeObjectURL\(url\),\s*1000\)/g) || [];
+  assert.equal(deferredMatches.length, 2);
+  assert.match(js, /Array\.isArray\(parsed\)\s*\?\s*parsed\s*:\s*\[\]/);
+});

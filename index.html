@@ -78,10 +78,12 @@
           </div>
 
           <div class="textarea-wrap">
+            <label for="source-text" class="sr-only">Source Text</label>
             <textarea
               id="source-text"
               class="translator-textarea"
               placeholder="Enter text or activate neural voice input..."
+              aria-label="Source Text"
               spellcheck="false"
               rows="7"
             ></textarea>
@@ -158,10 +160,12 @@
           </div>
 
           <div class="textarea-wrap">
+            <label for="target-text" class="sr-only">Translated Text</label>
             <textarea
               id="target-text"
               class="translator-textarea"
               placeholder="Translation output will appear here..."
+              aria-label="Translated Text"
               readonly
               rows="7"
             ></textarea>
@@ -236,11 +240,13 @@
         <button type="button" id="palette-close" class="btn-icon" aria-label="Close Language Palette">✕</button>
       </div>
       <div class="palette-search-wrap">
+        <label for="palette-search" class="sr-only">Search Languages</label>
         <input
           type="text"
           id="palette-search"
           class="palette-search"
           placeholder="Search languages (e.g. Japanese, es, Arabic)..."
+          aria-label="Search Languages"
           autocomplete="off"
         />
       </div>
