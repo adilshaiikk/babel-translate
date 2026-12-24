@@ -1,0 +1,17 @@
+{
+  "name": "babel-translate",
+  "version": "1.0.0",
+  "description": "Client-side translation web app supporting 100+ world languages, Web Speech API, and offline fallback.",
+  "main": "app.js",
+  "scripts": {
+    "start": "npx serve ."
+  },
+  "keywords": [
+    "translate",
+    "i18n",
+    "mymemory",
+    "web-speech-api",
+    "tts"
+  ],
+  "license": "MIT"
+}
