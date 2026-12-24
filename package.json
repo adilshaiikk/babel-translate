@@ -1,17 +1,20 @@
 {
   "name": "babel-translate",
-  "version": "1.2.1",
-  "description": "Client-side translation web app supporting 100+ world languages, Web Speech API, and offline fallback.",
+  "version": "1.3.0",
+  "description": "Client-side translation web app supporting 100+ world languages, placeholder glossary preservation, chunked long-document translation, timestamp-preserving SRT/VTT subtitles, and Web Speech API.",
   "main": "app.js",
   "scripts": {
-    "start": "npx serve ."
+    "start": "npx serve .",
+    "test": "node --test tests/smoke.test.mjs"
   },
   "keywords": [
     "translate",
     "i18n",
     "mymemory",
     "web-speech-api",
-    "tts"
+    "tts",
+    "srt",
+    "vtt"
   ],
   "license": "MIT"
 }

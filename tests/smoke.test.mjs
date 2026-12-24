@@ -6,54 +6,274 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(import.meta.dirname, "..");
-const { applyGlossary, loadGlossary, saveGlossary } = require(path.join(root, "app.js"));
+const app = require(path.join(root, "app.js"));
 
-test("index.html has export history button and translation status badge", () => {
+test("index.html has no duplicate IDs, includes privacy notice, status banner, and subtitle export", () => {
   const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  const duplicates = ids.filter((id, idx) => ids.indexOf(id) !== idx);
+  assert.deepEqual(duplicates, [], `Duplicate IDs found: ${duplicates.join(", ")}`);
+
+  // Verify #target-pane does not contain duplicate media-* elements
+  const targetPaneMatch = html.match(/id="target-pane"[\s\S]*?<\/article>/);
+  assert.ok(targetPaneMatch, "target-pane should exist");
+  assert.doesNotMatch(targetPaneMatch[0], /id="media-/);
+
+  assert.match(html, /id="privacy-notice"/);
+  assert.match(html, /id="status-banner"/);
+  assert.match(html, /id="status-msg"/);
+  assert.match(html, /id="export-subtitles-btn"/);
   assert.match(html, /id="export-history-btn"/);
   assert.match(html, /id="translation-status"/);
 });
 
-test("app.js has clear source confidence statuses and JSON history export", () => {
+test("app.js removes invented confidence labels and [Offline] echo fallback", () => {
   const js = fs.readFileSync(path.join(root, "app.js"), "utf8");
-  assert.match(js, /Source: Google GTX \(High confidence\)/);
-  assert.match(js, /Source: MyMemory \(Standard confidence\)/);
-  assert.match(js, /Source: Offline Fallback \(Phrasebook \/ Low confidence\)/);
+  assert.doesNotMatch(js, /High confidence/);
+  assert.doesNotMatch(js, /Standard confidence/);
+  assert.doesNotMatch(js, /Low confidence/);
+  assert.doesNotMatch(js, /\[Offline\]/);
   assert.match(js, /babel-translate-history\.json/);
+  assert.match(js, /new Option\("Auto-Detect", "auto"\)/);
 });
 
-test("app.js uses AbortController and latestRequestId guard to prevent stale responses", () => {
-  const js = fs.readFileSync(path.join(root, "app.js"), "utf8");
-  assert.match(js, /new AbortController\(\)/);
-  assert.match(js, /activeController\.abort\(\)/);
-  assert.match(js, /signal:\s*controller\.signal/);
-  assert.match(js, /requestId\s*!==\s*latestRequestId/);
-  assert.match(js, /err\.name\s*===\s*"AbortError"/);
+test("XSS escaping in renderGlossary and renderHistory formatters", () => {
+  const payload = `<img src=x onerror=alert(1)><script>alert("xss")</script>`;
+  const glossaryHtml = app.formatGlossaryItemHtml({ source: payload, target: `<b>${payload}</b>` });
+  assert.doesNotMatch(glossaryHtml, /<img/);
+  assert.doesNotMatch(glossaryHtml, /<script/);
+  assert.match(glossaryHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+  const historyHtml = app.formatHistoryItemHtml({
+    src: `<svg onload=alert(1)>`,
+    tgt: `es">`,
+    source: payload,
+    target: `hola <script>evil()</script>`
+  });
+  assert.doesNotMatch(historyHtml, /<svg/);
+  assert.doesNotMatch(historyHtml, /<script/);
+  assert.doesNotMatch(historyHtml, /<img/);
+  assert.match(historyHtml, /&lt;SVG ONLOAD=ALERT\(1\)&gt;/);
+  assert.match(historyHtml, /&lt;script&gt;evil\(\)&lt;\/script&gt;/);
 });
 
-test("index.html has Glossary & Terminology controls", () => {
-  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
-  assert.match(html, /id="glossary-source-input"/);
-  assert.match(html, /id="glossary-target-input"/);
-  assert.match(html, /id="add-glossary-btn"/);
-  assert.match(html, /id="glossary-list"/);
+test("Auto-Detect guards block swap, adapt mic locale, and skip MyMemory", async () => {
+  const swapCheck = app.canSwapLanguages("auto", "es");
+  assert.equal(swapCheck.ok, false);
+  assert.match(swapCheck.reason, /Auto-Detect/);
+  assert.equal(app.canSwapLanguages("en", "es").ok, true);
+
+  const micCfg = app.resolveVoiceInputLang("auto", "en-GB");
+  assert.equal(micCfg.lang, "en-GB");
+  assert.match(micCfg.warning, /Auto-Detect/);
+
+  const requestedUrls = [];
+  const translator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      requestedUrls.push(url);
+      return { ok: false, status: 500 };
+    }
+  });
+
+  const res = await translator.translate({ text: "hello world", src: "auto", tgt: "es" });
+  assert.equal(res.status, "unavailable");
+  assert.equal(res.text, "");
+  assert.match(res.error, /MyMemory does not support Auto-Detect/);
+  assert.equal(requestedUrls.some((u) => u.includes("mymemory")), false);
 });
 
-test("applyGlossary deterministically applies protected and preferred term pairs", () => {
-  const store = new Map();
-  const mockStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, v)
-  };
-  saveGlossary(
-    [
-      { source: "Aether OS", target: "Aether OS" },
-      { source: "neural matrix", target: "Matriz Neuronal" }
-    ],
-    mockStorage
+test("MyMemory non-200 responseStatus inside HTTP 200 JSON is rejected and does not echo [Offline]", async () => {
+  const translator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes("translate.googleapis.com")) {
+        return { ok: false, status: 500 };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          responseStatus: 429,
+          responseDetails: "MYMEMORY WARNING: QUOTA EXCEEDED",
+          responseData: { translatedText: "MYMEMORY WARNING: QUOTA EXCEEDED" }
+        })
+      };
+    }
+  });
+
+  const res = await translator.translate({ text: "untranslated custom phrase", src: "en", tgt: "es" });
+  assert.equal(res.status, "unavailable");
+  assert.equal(res.text, "");
+  assert.match(res.error, /MyMemory rejected request/);
+});
+
+test("Placeholder-based pre/post-translation glossary preservation protects terms across MT", async () => {
+  const glossary = [
+    { source: "Aether OS", target: "Aether OS" },
+    { source: "neural matrix", target: "Matriz Neuronal" }
+  ];
+
+  const { maskedText, tokens } = app.protectWithGlossary("Welcome to aether os and the Neural Matrix.", glossary);
+  assert.doesNotMatch(maskedText, /aether os/i);
+  assert.doesNotMatch(maskedText, /Neural Matrix/i);
+  assert.equal(tokens.length, 2);
+
+  let sentToApi = "";
+  const translator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      sentToApi = parsed.searchParams.get("q");
+      // Simulate MT translating surrounding words while keeping placeholders (even with added spaces)
+      const mt = sentToApi
+        .replace("Welcome to", "Bienvenido a")
+        .replace("and the", "y la")
+        .replace("__BABEL_TERM_0__", "__ BABEL_TERM_0 __");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [[[mt]], null, "en"]
+      };
+    }
+  });
+
+  const res = await translator.translate({
+    text: "Welcome to aether os and the Neural Matrix.",
+    src: "en",
+    tgt: "es",
+    glossary
+  });
+  assert.doesNotMatch(sentToApi, /aether os/i);
+  assert.equal(res.status, "ok");
+  assert.equal(res.text, "Bienvenido a Aether OS y la Matriz Neuronal.");
+});
+
+test("Out-of-order request guard cancels stale request and bounded retry/timeout works", async () => {
+  let firstAborted = false;
+  let releaseFirst;
+  const firstPending = new Promise((r) => { releaseFirst = r; });
+
+  const translator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url, opts) => {
+      const q = new URL(url).searchParams.get("q");
+      if (q === "first") {
+        opts.signal.addEventListener("abort", () => { firstAborted = true; });
+        await firstPending;
+        return { ok: true, status: 200, json: async () => [[["primero"]], null, "en"] };
+      }
+      return { ok: true, status: 200, json: async () => [[["segundo"]], null, "en"] };
+    }
+  });
+
+  const p1 = translator.translate({ text: "first", src: "en", tgt: "es" });
+  const p2 = translator.translate({ text: "second", src: "en", tgt: "es" });
+  releaseFirst();
+
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(firstAborted, true);
+  assert.equal(r1.aborted, true);
+  assert.equal(r2.aborted, false);
+  assert.equal(r2.text, "segundo");
+
+  // Bounded retry on transient 503 -> succeeds on 3rd attempt
+  let attempts = 0;
+  const res = await app.fetchWithTimeoutAndRetry("https://example.test", {
+    maxRetries: 2,
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      attempts++;
+      if (attempts < 3) return { ok: false, status: 503 };
+      return { ok: true, status: 200 };
+    }
+  });
+  assert.equal(attempts, 3);
+  assert.equal(res.ok, true);
+
+  // Timeout via AbortController
+  await assert.rejects(
+    () =>
+      app.fetchWithTimeoutAndRetry("https://example.test", {
+        timeoutMs: 20,
+        maxRetries: 0,
+        retryDelayMs: 0,
+        fetchImpl: (_u, opts) =>
+          new Promise((_resolve, reject) => {
+            opts.signal.addEventListener("abort", () => {
+              const e = new Error("Aborted");
+              e.name = "AbortError";
+              reject(e);
+            });
+          })
+      }),
+    /timed out/
   );
-  const loaded = loadGlossary(mockStorage);
-  assert.equal(loaded.length, 2);
-  const output = applyGlossary("Welcome to aether os and the Neural Matrix.", loaded);
-  assert.equal(output, "Welcome to Aether OS and the Matriz Neuronal.");
+});
+
+test("Long document (>5000 chars) chunked batching splits and translates cleanly", async () => {
+  const longText = Array.from({ length: 120 }, (_, i) => `Sentence number ${i + 1} is part of a long document.`).join(" ");
+  assert.ok(longText.length > app.LONG_DOC_WARNING_CHARS);
+
+  const chunks = app.chunkText(longText, 1500);
+  assert.ok(chunks.length >= 4);
+  assert.equal(chunks.join(""), longText);
+
+  let apiCalls = 0;
+  const translator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      apiCalls++;
+      const q = new URL(url).searchParams.get("q");
+      return { ok: true, status: 200, json: async () => [[[q]], null, "en"] };
+    }
+  });
+
+  const res = await translator.translate({ text: longText, src: "en", tgt: "es" });
+  assert.equal(res.status, "ok");
+  assert.equal(res.chunkCount, apiCalls);
+  assert.equal(res.text, longText);
+});
+
+test("SRT and VTT round-trip preserves cue IDs, timestamps, and settings", () => {
+  const srtInput = [
+    "1",
+    "00:00:01,000 --> 00:00:03,500",
+    "Hello world",
+    "Second line",
+    "",
+    "2",
+    "00:00:04,000 --> 00:00:06,250",
+    "Goodbye"
+  ].join("\n");
+
+  const parsedSrt = app.parseSubtitles(srtInput, "srt");
+  assert.equal(parsedSrt.format, "srt");
+  assert.equal(parsedSrt.cues.length, 2);
+  assert.equal(parsedSrt.cues[0].id, "1");
+  assert.equal(parsedSrt.cues[0].start, "00:00:01,000");
+  assert.equal(parsedSrt.cues[0].end, "00:00:03,500");
+
+  const exportedSrt = app.exportSubtitles(parsedSrt, ["Hola mundo\nSegunda línea", "Adiós"]);
+  assert.match(exportedSrt, /^1\n00:00:01,000 --> 00:00:03,500\nHola mundo\nSegunda línea\n\n2\n00:00:04,000 --> 00:00:06,250\nAdiós\n$/);
+
+  const vttInput = [
+    "WEBVTT - Demo Track",
+    "",
+    "intro",
+    "00:00.500 --> 00:02.000 align:start position:10%",
+    "First cue",
+    "",
+    "00:02.500 --> 00:04.000",
+    "Second cue"
+  ].join("\n");
+
+  const parsedVtt = app.parseSubtitles(vttInput, "vtt");
+  assert.equal(parsedVtt.format, "vtt");
+  assert.equal(parsedVtt.header, "WEBVTT - Demo Track");
+  assert.equal(parsedVtt.cues.length, 2);
+  assert.equal(parsedVtt.cues[0].settings, "align:start position:10%");
+
+  const exportedVtt = app.exportSubtitles(parsedVtt, ["Primer subtítulo", "Segundo subtítulo"]);
+  assert.match(exportedVtt, /^WEBVTT - Demo Track\n\nintro\n00:00\.500 --> 00:02\.000 align:start position:10%\nPrimer subtítulo\n\n00:02\.500 --> 00:04\.000\nSegundo subtítulo\n$/);
 });

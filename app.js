@@ -1,7 +1,8 @@
 /**
  * Babel Translate - Client-side Translation Engine
- * Supports 100+ world languages, MyMemory API with offline fallback,
- * Web Speech API (TTS & Voice Input), and localStorage history.
+ * Supports 100+ world languages, Google GTX & MyMemory APIs with timeout/retry,
+ * placeholder-based glossary preservation, chunked long-document translation,
+ * timestamp-preserving SRT/VTT subtitles, Web Speech API, and localStorage history.
  */
 
 const LANGUAGES = [
@@ -128,9 +129,38 @@ const OFFLINE_PHRASEBOOK = {
 const HISTORY_KEY = "babel_translate_history_v1";
 const GLOSSARY_KEY = "babel_translate_glossary_v1";
 const MAX_HISTORY = 25;
+const LONG_DOC_WARNING_CHARS = 5000;
+const GOOGLE_CHUNK_SIZE = 1500;
+const MYMEMORY_CHUNK_SIZE = 450;
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }[ch]));
+}
+
+function formatGlossaryItemHtml(entry) {
+  const source = String(entry?.source || "");
+  const target = String(entry?.target || "");
+  const targetLabel = target && target !== source ? target : `${source} (protected)`;
+  return `<span><strong>${escapeHtml(source)}</strong> → ${escapeHtml(targetLabel)}</span>`;
+}
+
+function formatHistoryItemHtml(item) {
+  const src = String(item?.src || "").toUpperCase();
+  const tgt = String(item?.tgt || "").toUpperCase();
+  return `
+    <span class="history-langs">${escapeHtml(src)} → ${escapeHtml(tgt)}</span>
+    <span class="history-text">${escapeHtml(item?.source || "")} → ${escapeHtml(item?.target || "")}</span>
+  `;
 }
 
 function loadGlossary(storage = typeof localStorage !== "undefined" ? localStorage : null) {
@@ -152,630 +182,1097 @@ function saveGlossary(glossary, storage = typeof localStorage !== "undefined" ? 
   }
 }
 
-function applyGlossary(text, glossary = []) {
-  let result = String(text || "");
-  if (!result || !Array.isArray(glossary) || !glossary.length) return result;
+// Placeholder-based pre/post-translation glossary preservation
+function protectWithGlossary(text, glossary = []) {
+  let maskedText = String(text || "");
+  const tokens = [];
+  if (!maskedText || !Array.isArray(glossary) || !glossary.length) {
+    return { maskedText, tokens };
+  }
+
   const sorted = [...glossary]
     .filter((entry) => entry && String(entry.source || "").trim())
     .sort((a, b) => String(b.source).length - String(a.source).length);
+
   for (const entry of sorted) {
     const src = String(entry.source).trim();
     const tgt = String(entry.target || "").trim() || src;
     const isWord = /^[A-Za-z0-9_ ]+$/.test(src);
     const pattern = isWord ? `\\b${escapeRegExp(src)}\\b` : escapeRegExp(src);
-    result = result.replace(new RegExp(pattern, "gi"), tgt);
+    const regex = new RegExp(pattern, "gi");
+
+    maskedText = maskedText.replace(regex, () => {
+      const idx = tokens.length;
+      const placeholder = `__BABEL_TERM_${idx}__`;
+      tokens.push({ index: idx, placeholder, target: tgt });
+      return placeholder;
+    });
+  }
+
+  return { maskedText, tokens };
+}
+
+function restoreGlossary(translatedText, tokens = []) {
+  let result = String(translatedText || "");
+  if (!result || !Array.isArray(tokens) || !tokens.length) return result;
+  for (const token of tokens) {
+    const pattern = new RegExp(`_{1,2}\\s*BABEL_TERM_${token.index}\\s*_{1,2}`, "gi");
+    result = result.replace(pattern, () => token.target);
   }
   return result;
 }
 
-if (typeof document !== "undefined") {
-document.addEventListener("DOMContentLoaded", () => {
-  const sourceLangEl = document.getElementById("source-lang");
-  const targetLangEl = document.getElementById("target-lang");
-  const sourceTextEl = document.getElementById("source-text");
-  const targetTextEl = document.getElementById("target-text");
-  const swapBtn = document.getElementById("swap-btn");
-  const copyBtn = document.getElementById("copy-btn");
-  const speakBtn = document.getElementById("speak-btn");
-  const micBtn = document.getElementById("mic-btn");
-  const clearBtn = document.getElementById("clear-btn");
-  const historyListEl = document.getElementById("history-list");
-  const exportHistoryBtn = document.getElementById("export-history-btn");
-  const clearHistoryBtn = document.getElementById("clear-history-btn");
-  const charCountEl = document.getElementById("char-count");
-  const statusEl = document.getElementById("status-msg") || document.getElementById("translation-status");
-  const latencyBadgeEl = document.getElementById("latency-badge");
+function applyGlossary(text, glossary = []) {
+  const { maskedText, tokens } = protectWithGlossary(text, glossary);
+  return restoreGlossary(maskedText, tokens);
+}
 
-  // Media upload elements
-  const mediaUploadEl = document.getElementById("media-upload");
-  const mediaUploadBtn = document.getElementById("media-upload-btn");
-  const mediaPreviewEl = document.getElementById("media-preview");
-  const mediaFileNameEl = document.getElementById("media-file-name");
-  const mediaPlayerWrapEl = document.getElementById("media-player-wrap");
-  const mediaClearBtn = document.getElementById("media-clear-btn");
+// Language Auto-Detect Guards
+function canSwapLanguages(src, tgt) {
+  if (src === "auto") {
+    return { ok: false, reason: "Cannot swap languages while Source Language is Auto-Detect. Select a specific source language first." };
+  }
+  if (!src || !tgt) {
+    return { ok: false, reason: "Source and target languages must be selected." };
+  }
+  return { ok: true };
+}
 
-  // Language palette elements
-  const paletteTrigger = document.getElementById("palette-trigger");
-  const langPaletteEl = document.getElementById("lang-palette");
-  const paletteCloseBtn = document.getElementById("palette-close");
-  const paletteSearchEl = document.getElementById("palette-search");
-  const paletteListEl = document.getElementById("palette-list");
-  const paletteModeSourceBtn = document.getElementById("palette-mode-source");
-  const paletteModeTargetBtn = document.getElementById("palette-mode-target");
+function resolveVoiceInputLang(src, fallbackLocale = "en-US") {
+  if (src === "auto") {
+    return {
+      lang: fallbackLocale || "en-US",
+      warning: `Voice input using browser locale (${fallbackLocale || "en-US"}); Auto-Detect is not supported by Web Speech API.`
+    };
+  }
+  return { lang: src, warning: null };
+}
 
-  let debounceTimer = null;
-  let recognition = null;
-  let isListening = false;
-  let activeMediaUrl = null;
-  let paletteMode = "source";
+function offlineFallback(text, src, tgt) {
+  if (src === "auto") return null;
+  const pair = `${src}|${tgt}`;
+  const lower = String(text || "").trim().toLowerCase();
+  if (OFFLINE_PHRASEBOOK[pair] && OFFLINE_PHRASEBOOK[pair][lower]) {
+    return OFFLINE_PHRASEBOOK[pair][lower];
+  }
+  return null;
+}
 
-  function setStatus(msg) {
-    if (statusEl) statusEl.textContent = msg;
+// Chunked batching for long documents (>5000 chars or API chunk limits)
+function chunkText(text, maxChars = GOOGLE_CHUNK_SIZE) {
+  const input = String(text || "");
+  if (!input) return [];
+  if (input.length <= maxChars) return [input];
+
+  const chunks = [];
+  let remaining = input;
+
+  while (remaining.length > maxChars) {
+    const slice = remaining.slice(0, maxChars);
+    let splitIdx = -1;
+
+    // Prefer paragraph, then newline, then sentence boundary, then space
+    const paraIdx = slice.lastIndexOf("\n\n");
+    const lineIdx = slice.lastIndexOf("\n");
+    const sentMatch = [...slice.matchAll(/[.!?]\s+/g)].pop();
+    const sentIdx = sentMatch ? sentMatch.index + sentMatch[0].length : -1;
+    const spaceIdx = slice.lastIndexOf(" ");
+
+    if (paraIdx > maxChars * 0.3) splitIdx = paraIdx + 2;
+    else if (lineIdx > maxChars * 0.3) splitIdx = lineIdx + 1;
+    else if (sentIdx > maxChars * 0.3) splitIdx = sentIdx;
+    else if (spaceIdx > maxChars * 0.3) splitIdx = spaceIdx + 1;
+    else splitIdx = maxChars;
+
+    chunks.push(remaining.slice(0, splitIdx));
+    remaining = remaining.slice(splitIdx);
   }
 
-  function populateLanguages() {
-    if (!sourceLangEl || !targetLangEl) return;
-    const fragSource = document.createDocumentFragment();
-    const fragTarget = document.createDocumentFragment();
+  if (remaining.length > 0) chunks.push(remaining);
+  return chunks;
+}
 
-    LANGUAGES.forEach(({ code, name, native }) => {
-      const label = `${name} (${native})`;
-      const opt1 = new Option(label, code);
-      const opt2 = new Option(label, code);
-      fragSource.appendChild(opt1);
-      fragTarget.appendChild(opt2);
-    });
+// Timestamp-preserving SRT / VTT parser and exporter
+const TIMESTAMP_LINE_RE = /^(\d{2}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})(?:\s+(.*))?$/;
 
-    sourceLangEl.innerHTML = "";
-    targetLangEl.innerHTML = "";
-    sourceLangEl.appendChild(fragSource);
-    targetLangEl.appendChild(fragTarget);
+function parseSubtitles(raw, formatHint = "") {
+  const normalized = String(raw || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  const isVtt = formatHint.toLowerCase() === "vtt" || /^WEBVTT\b/i.test(lines[0] || "");
+  const format = isVtt ? "vtt" : "srt";
 
-    sourceLangEl.value = "en";
-    targetLangEl.value = "es";
-  }
+  const blocks = normalized.split(/\n{2,}/);
+  let header = isVtt ? "WEBVTT" : "";
+  const cues = [];
 
-  function offlineFallback(text, src, tgt) {
-    const pair = `${src}|${tgt}`;
-    const lower = text.trim().toLowerCase();
-    if (OFFLINE_PHRASEBOOK[pair] && OFFLINE_PHRASEBOOK[pair][lower]) {
-      return OFFLINE_PHRASEBOOK[pair][lower];
+  blocks.forEach((block, blockIdx) => {
+    const blockLines = block.split("\n").map((l) => l.replace(/\s+$/, ""));
+    const nonEmpty = blockLines.filter((l) => l.trim() !== "");
+    if (nonEmpty.length === 0) return;
+
+    if (blockIdx === 0 && isVtt && /^WEBVTT\b/i.test(nonEmpty[0])) {
+      header = block.trimEnd();
+      return;
     }
-    return `[Offline] ${text}`;
+
+    if (isVtt && (/^NOTE\b/i.test(nonEmpty[0]) || /^STYLE\b/i.test(nonEmpty[0]))) {
+      return;
+    }
+
+    const tsLineIdx = blockLines.findIndex((line) => TIMESTAMP_LINE_RE.test(line.trim()));
+    if (tsLineIdx === -1) return;
+
+    const match = blockLines[tsLineIdx].trim().match(TIMESTAMP_LINE_RE);
+    const idLines = blockLines.slice(0, tsLineIdx).map((l) => l.trim()).filter(Boolean);
+    const id = idLines.length > 0 ? idLines[idLines.length - 1] : null;
+    const textLines = blockLines.slice(tsLineIdx + 1);
+
+    cues.push({
+      id,
+      start: match[1],
+      end: match[2],
+      settings: match[3] ? match[3].trim() : "",
+      text: textLines.join("\n")
+    });
+  });
+
+  return { format, header, cues };
+}
+
+function exportSubtitles(parsedDoc, translatedCueTexts = null) {
+  if (!parsedDoc || !Array.isArray(parsedDoc.cues)) return "";
+  const format = parsedDoc.format === "vtt" ? "vtt" : "srt";
+  const parts = [];
+
+  if (format === "vtt") {
+    parts.push(parsedDoc.header || "WEBVTT");
   }
 
+  parsedDoc.cues.forEach((cue, idx) => {
+    const cueLines = [];
+    if (cue.id !== null && cue.id !== undefined && cue.id !== "") {
+      cueLines.push(String(cue.id));
+    } else if (format === "srt") {
+      cueLines.push(String(idx + 1));
+    }
+    const timeLine = cue.settings
+      ? `${cue.start} --> ${cue.end} ${cue.settings}`
+      : `${cue.start} --> ${cue.end}`;
+    cueLines.push(timeLine);
+    const text = Array.isArray(translatedCueTexts) && translatedCueTexts[idx] !== undefined
+      ? translatedCueTexts[idx]
+      : cue.text;
+    cueLines.push(String(text || ""));
+    parts.push(cueLines.join("\n"));
+  });
+
+  return parts.join("\n\n") + "\n";
+}
+
+// Fetch with AbortController timeout and bounded retries
+async function fetchWithTimeoutAndRetry(url, {
+  signal,
+  timeoutMs = 8000,
+  maxRetries = 2,
+  retryDelayMs = 250,
+  fetchImpl = typeof fetch !== "undefined" ? fetch : null,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms))
+} = {}) {
+  if (!fetchImpl) throw new Error("Fetch API is unavailable");
+
+  let lastError = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal && signal.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    const attemptController = new AbortController();
+    let onOuterAbort = null;
+    if (signal) {
+      onOuterAbort = () => attemptController.abort();
+      signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => attemptController.abort(), timeoutMs);
+    try {
+      const res = await fetchImpl(url, { signal: attemptController.signal });
+      if (res.ok) return res;
+
+      const transient = res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (!transient || attempt === maxRetries) {
+        return res;
+      }
+      lastError = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      if (signal && signal.aborted) {
+        throw err;
+      }
+      if (err && err.name === "AbortError") {
+        lastError = new Error(`Request timed out after ${timeoutMs}ms`);
+        lastError.name = "TimeoutError";
+      } else {
+        lastError = err;
+      }
+      if (attempt === maxRetries) {
+        throw lastError;
+      }
+    } finally {
+      clearTimeout(timer);
+      if (signal && onOuterAbort) {
+        signal.removeEventListener("abort", onOuterAbort);
+      }
+    }
+
+    if (retryDelayMs > 0) {
+      await sleepImpl(retryDelayMs * (attempt + 1));
+    }
+  }
+
+  throw lastError || new Error("Request failed");
+}
+
+function createTranslator({
+  fetchImpl = typeof fetch !== "undefined" ? fetch : null,
+  timeoutMs = 8000,
+  maxRetries = 2,
+  retryDelayMs = 250,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms))
+} = {}) {
   let activeController = null;
   let latestRequestId = 0;
 
-  async function translateText() {
-    if (!sourceTextEl || !targetTextEl || !sourceLangEl || !targetLangEl) return;
+  async function translateChunkGoogle(chunk, src, tgt, signal) {
+    const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(src)}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(chunk)}`;
+    const gRes = await fetchWithTimeoutAndRetry(googleUrl, {
+      signal, timeoutMs, maxRetries, retryDelayMs, fetchImpl, sleepImpl
+    });
+    if (!gRes.ok) throw new Error(`Google GTX HTTP ${gRes.status}`);
+    const gData = await gRes.json();
+    if (!Array.isArray(gData) || !Array.isArray(gData[0])) {
+      throw new Error("Invalid Google GTX response");
+    }
+    const translated = gData[0].map((part) => (Array.isArray(part) && part[0] ? part[0] : "")).join("");
+    if (!translated) throw new Error("Empty Google GTX translation");
+    const detectedLang = typeof gData[2] === "string" ? gData[2] : null;
+    return { translated, detectedLang };
+  }
+
+  async function translateChunkMyMemory(chunk, src, tgt, signal) {
+    if (src === "auto") {
+      throw new Error("MyMemory does not support Auto-Detect");
+    }
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
+    const res = await fetchWithTimeoutAndRetry(url, {
+      signal, timeoutMs, maxRetries, retryDelayMs, fetchImpl, sleepImpl
+    });
+    if (!res.ok) throw new Error(`MyMemory HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || Number(data.responseStatus) !== 200 || !data.responseData || typeof data.responseData.translatedText !== "string") {
+      const detail = data && data.responseDetails ? data.responseDetails : `status ${data?.responseStatus ?? "unknown"}`;
+      throw new Error(`MyMemory rejected request (${detail})`);
+    }
+    return data.responseData.translatedText;
+  }
+
+  async function translate({ text, src, tgt, glossary = [] }) {
     const requestId = ++latestRequestId;
     if (activeController) {
       activeController.abort();
       activeController = null;
     }
 
-    const text = sourceTextEl.value.trim();
-    if (!text) {
-      targetTextEl.value = "";
-      setStatus("READY");
-      if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
-      return;
+    const trimmed = String(text || "").trim();
+    if (!trimmed) {
+      return { status: "empty", text: "", engine: null, aborted: false };
     }
 
-    const src = sourceLangEl.value;
-    const tgt = targetLangEl.value;
-
     if (src === tgt) {
-      targetTextEl.value = text;
-      setStatus("Source and target languages are identical.");
-      if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
-      return;
+      return { status: "identical", text: trimmed, engine: "None", detectedLang: src, aborted: false };
     }
 
     const controller = new AbortController();
     activeController = controller;
-    setStatus("Translating...");
-    const startTime = performance.now();
-    try {
-      const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(src)}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(text)}`;
-      const gRes = await fetch(googleUrl, { signal: controller.signal });
-      if (!gRes.ok) throw new Error(`HTTP ${gRes.status}`);
-      const gData = await gRes.json();
-      if (requestId !== latestRequestId || controller.signal.aborted) return;
 
-      if (Array.isArray(gData) && Array.isArray(gData[0])) {
-        const rawTranslated = gData[0].map((chunk) => (Array.isArray(chunk) && chunk[0] ? chunk[0] : "")).join("");
-        if (rawTranslated) {
-          const translated = applyGlossary(rawTranslated, loadGlossary());
-          targetTextEl.value = translated;
-          setStatus("Source: Google GTX (High confidence)");
-          if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
-          saveHistory({ src, tgt, source: text, target: translated, engine: "Google GTX", ts: Date.now() });
-          return;
+    const { maskedText, tokens } = protectWithGlossary(trimmed, glossary);
+
+    const runProvider = async (provider) => {
+      const maxChars = provider === "mymemory" ? MYMEMORY_CHUNK_SIZE : GOOGLE_CHUNK_SIZE;
+      const chunks = chunkText(maskedText, maxChars);
+      const outputs = [];
+      let detectedLang = null;
+
+      for (const chunk of chunks) {
+        if (requestId !== latestRequestId || controller.signal.aborted) {
+          return { aborted: true };
+        }
+        if (provider === "google") {
+          const res = await translateChunkGoogle(chunk, src, tgt, controller.signal);
+          outputs.push(res.translated);
+          if (!detectedLang && res.detectedLang) detectedLang = res.detectedLang;
+        } else {
+          const translatedChunk = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
+          outputs.push(translatedChunk);
         }
       }
-      throw new Error("Invalid Google Translate response");
-    } catch (err) {
-      if ((err && err.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) return;
+
+      if (requestId !== latestRequestId || controller.signal.aborted) {
+        return { aborted: true };
+      }
+
+      return {
+        aborted: false,
+        text: restoreGlossary(outputs.join(""), tokens),
+        detectedLang,
+        chunkCount: chunks.length
+      };
+    };
+
+    try {
+      const gOut = await runProvider("google");
+      if (gOut.aborted) return { status: "aborted", aborted: true };
+      return {
+        status: "ok",
+        text: gOut.text,
+        engine: "Google GTX",
+        detectedLang: gOut.detectedLang,
+        chunkCount: gOut.chunkCount,
+        aborted: false
+      };
+    } catch (googleErr) {
+      if ((googleErr && googleErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) {
+        return { status: "aborted", aborted: true };
+      }
+
+      if (src === "auto") {
+        return {
+          status: "unavailable",
+          text: "",
+          engine: null,
+          error: `Google GTX failed (${googleErr.message}) and MyMemory does not support Auto-Detect. Select a specific source language.`,
+          aborted: false
+        };
+      }
+
       try {
-        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (requestId !== latestRequestId || controller.signal.aborted) return;
-
-        if (data && data.responseData && data.responseData.translatedText) {
-          const translated = applyGlossary(data.responseData.translatedText, loadGlossary());
-          targetTextEl.value = translated;
-          setStatus("Source: MyMemory (Standard confidence)");
-          if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
-          saveHistory({ src, tgt, source: text, target: translated, engine: "MyMemory", ts: Date.now() });
-          return;
+        const mOut = await runProvider("mymemory");
+        if (mOut.aborted) return { status: "aborted", aborted: true };
+        return {
+          status: "ok",
+          text: mOut.text,
+          engine: "MyMemory",
+          detectedLang: null,
+          chunkCount: mOut.chunkCount,
+          aborted: false
+        };
+      } catch (mmErr) {
+        if ((mmErr && mmErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) {
+          return { status: "aborted", aborted: true };
         }
-        throw new Error("Invalid MyMemory response");
-      } catch (fallbackErr) {
-        if ((fallbackErr && fallbackErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) return;
-        const fallback = applyGlossary(offlineFallback(text, src, tgt), loadGlossary());
-        targetTextEl.value = fallback;
-        setStatus("Source: Offline Fallback (Phrasebook / Low confidence)");
-        if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+        const phraseMatch = offlineFallback(trimmed, src, tgt);
+        if (phraseMatch !== null) {
+          return {
+            status: "phrasebook",
+            text: applyGlossary(phraseMatch, glossary),
+            engine: "Offline Phrasebook",
+            aborted: false
+          };
+        }
+        return {
+          status: "unavailable",
+          text: "",
+          engine: null,
+          error: `Translation unavailable (${mmErr.message}).`,
+          aborted: false
+        };
       }
     }
   }
 
-  function getHistory() {
-    try {
-      return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
-    } catch {
-      return [];
+  return { translate, getLatestRequestId: () => latestRequestId };
+}
+
+// ============================================================================
+// Browser DOM Wiring
+// ============================================================================
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", () => {
+    const sourceLangEl = document.getElementById("source-lang");
+    const targetLangEl = document.getElementById("target-lang");
+    const sourceTextEl = document.getElementById("source-text");
+    const targetTextEl = document.getElementById("target-text");
+    const detectedLangEl = document.getElementById("detected-lang");
+    const swapBtn = document.getElementById("swap-btn");
+    const copyBtn = document.getElementById("copy-btn");
+    const speakBtn = document.getElementById("speak-btn");
+    const micBtn = document.getElementById("mic-btn");
+    const clearBtn = document.getElementById("clear-btn");
+    const exportSubtitlesBtn = document.getElementById("export-subtitles-btn");
+    const historyListEl = document.getElementById("history-list");
+    const exportHistoryBtn = document.getElementById("export-history-btn");
+    const clearHistoryBtn = document.getElementById("clear-history-btn");
+    const charCountEl = document.getElementById("char-count");
+    const statusBannerEl = document.getElementById("status-banner");
+    const statusMsgEl = document.getElementById("status-msg");
+    const translationBadgeEl = document.getElementById("translation-status");
+    const latencyBadgeEl = document.getElementById("latency-badge");
+
+    // Media upload elements
+    const mediaUploadEl = document.getElementById("media-upload");
+    const mediaUploadBtn = document.getElementById("media-upload-btn");
+    const mediaPreviewEl = document.getElementById("media-preview");
+    const mediaFileNameEl = document.getElementById("media-file-name");
+    const mediaPlayerWrapEl = document.getElementById("media-player-wrap");
+    const mediaClearBtn = document.getElementById("media-clear-btn");
+
+    // Language palette elements
+    const paletteTrigger = document.getElementById("palette-trigger");
+    const langPaletteEl = document.getElementById("lang-palette");
+    const paletteCloseBtn = document.getElementById("palette-close");
+    const paletteSearchEl = document.getElementById("palette-search");
+    const paletteListEl = document.getElementById("palette-list");
+    const paletteModeSourceBtn = document.getElementById("palette-mode-source");
+    const paletteModeTargetBtn = document.getElementById("palette-mode-target");
+
+    const translator = createTranslator();
+
+    let debounceTimer = null;
+    let recognition = null;
+    let isListening = false;
+    let activeMediaUrl = null;
+    let paletteMode = "source";
+    let activeSubtitleDoc = null;
+    let activeSubtitleFileName = "";
+    let activeTranslatedCues = null;
+
+    function setBannerStatus(msg, level = "ok", badgeText = null) {
+      if (statusMsgEl) statusMsgEl.textContent = msg;
+      if (statusBannerEl) {
+        statusBannerEl.classList.remove("status-warn", "status-error", "status-ok");
+        statusBannerEl.classList.add(`status-${level}`);
+      }
+      if (translationBadgeEl && badgeText) {
+        translationBadgeEl.textContent = badgeText;
+      }
     }
-  }
 
-  function saveHistory(entry) {
-    const history = getHistory();
-    if (history.length > 0 && history[0].source === entry.source && history[0].tgt === entry.tgt) {
-      return;
-    }
-    history.unshift(entry);
-    if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
-    try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
-    } catch {
-      // Ignore storage quota errors
-    }
-    renderHistory();
-  }
-
-  function renderHistory() {
-    if (!historyListEl) return;
-    const history = getHistory();
-    historyListEl.innerHTML = "";
-    if (history.length === 0) {
-      const empty = document.createElement("li");
-      empty.className = "history-empty";
-      empty.textContent = "No translation history yet.";
-      historyListEl.appendChild(empty);
-      return;
-    }
-
-    history.forEach((item) => {
-      const li = document.createElement("li");
-      li.className = "history-item";
-      li.innerHTML = `
-        <span class="history-langs">${item.src.toUpperCase()} → ${item.tgt.toUpperCase()}</span>
-        <span class="history-text">${escapeHtml(item.source)} → ${escapeHtml(item.target)}</span>
-      `;
-      li.addEventListener("click", () => {
-        if (sourceLangEl) sourceLangEl.value = item.src;
-        if (targetLangEl) targetLangEl.value = item.tgt;
-        if (sourceTextEl) sourceTextEl.value = item.source;
-        if (targetTextEl) targetTextEl.value = item.target;
-        updateCharCount();
-      });
-      historyListEl.appendChild(li);
-    });
-  }
-
-  function escapeHtml(str) {
-    return str.replace(/[&<>"']/g, (ch) => ({
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#39;"
-    }[ch]));
-  }
-
-  function updateCharCount() {
-    if (charCountEl && sourceTextEl) {
-      charCountEl.textContent = `${sourceTextEl.value.length} / 5000`;
-    }
-  }
-
-  if (sourceTextEl) {
-    sourceTextEl.addEventListener("input", () => {
-      updateCharCount();
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(translateText, 450);
-    });
-  }
-
-  if (sourceLangEl) sourceLangEl.addEventListener("change", translateText);
-  if (targetLangEl) targetLangEl.addEventListener("change", translateText);
-
-  if (swapBtn) {
-    swapBtn.addEventListener("click", () => {
+    function populateLanguages() {
       if (!sourceLangEl || !targetLangEl) return;
-      const tmpLang = sourceLangEl.value;
-      sourceLangEl.value = targetLangEl.value;
-      targetLangEl.value = tmpLang;
+      const fragSource = document.createDocumentFragment();
+      const fragTarget = document.createDocumentFragment();
 
-      if (sourceTextEl && targetTextEl && targetTextEl.value) {
-        const tmpText = sourceTextEl.value;
-        sourceTextEl.value = targetTextEl.value;
-        targetTextEl.value = tmpText;
-        updateCharCount();
+      // Restore Auto-Detect on source language dropdown
+      fragSource.appendChild(new Option("Auto-Detect", "auto"));
+
+      LANGUAGES.forEach(({ code, name, native }) => {
+        const label = `${name} (${native})`;
+        fragSource.appendChild(new Option(label, code));
+        fragTarget.appendChild(new Option(label, code));
+      });
+
+      sourceLangEl.innerHTML = "";
+      targetLangEl.innerHTML = "";
+      sourceLangEl.appendChild(fragSource);
+      targetLangEl.appendChild(fragTarget);
+
+      sourceLangEl.value = "en";
+      targetLangEl.value = "es";
+    }
+
+    function updateCharCount() {
+      if (!charCountEl || !sourceTextEl) return;
+      const len = sourceTextEl.value.length;
+      if (len > LONG_DOC_WARNING_CHARS) {
+        charCountEl.textContent = `${len} chars (>5000: chunked batching)`;
+        charCountEl.classList.add("char-warn");
+      } else {
+        charCountEl.textContent = `${len} chars`;
+        charCountEl.classList.remove("char-warn");
       }
-      translateText();
-    });
-  }
+    }
 
-  if (copyBtn) {
-    copyBtn.addEventListener("click", async () => {
-      if (!targetTextEl || !targetTextEl.value) return;
-      try {
-        await navigator.clipboard.writeText(targetTextEl.value);
-        setStatus("Copied to clipboard!");
-      } catch {
-        targetTextEl.select();
-        document.execCommand("copy");
-        setStatus("Copied to clipboard!");
+    async function translateSubtitlesDoc() {
+      if (!activeSubtitleDoc || !sourceLangEl || !targetLangEl || !targetTextEl) return;
+      const src = sourceLangEl.value;
+      const tgt = targetLangEl.value;
+      const glossary = loadGlossary();
+      const startTime = performance.now();
+
+      setBannerStatus(`Translating ${activeSubtitleDoc.cues.length} subtitle cues (preserving timestamps)...`, "ok", "TRANSLATING");
+      const translatedCues = [];
+
+      for (let i = 0; i < activeSubtitleDoc.cues.length; i++) {
+        const cue = activeSubtitleDoc.cues[i];
+        const res = await translator.translate({ text: cue.text, src, tgt, glossary });
+        if (res.aborted) return;
+        if (res.status === "unavailable") {
+          targetTextEl.value = "";
+          activeTranslatedCues = null;
+          setBannerStatus(res.error || "Subtitle translation unavailable.", "error", "UNAVAILABLE");
+          return;
+        }
+        translatedCues.push(res.text);
       }
-    });
-  }
 
-  if (speakBtn) {
-    speakBtn.addEventListener("click", () => {
-      if (!targetTextEl || !targetTextEl.value) return;
-      if (!("speechSynthesis" in window)) {
-        setStatus("Text-to-speech not supported in this browser.");
+      activeTranslatedCues = translatedCues;
+      targetTextEl.value = exportSubtitles(activeSubtitleDoc, translatedCues);
+      if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+      setBannerStatus(`Translated ${translatedCues.length} subtitle cues with timestamps intact.`, "ok", "SUBTITLES READY");
+    }
+
+    async function translateText() {
+      if (!sourceTextEl || !targetTextEl || !sourceLangEl || !targetLangEl) return;
+
+      if (activeSubtitleDoc) {
+        await translateSubtitlesDoc();
         return;
       }
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(targetTextEl.value);
-      if (targetLangEl) utterance.lang = targetLangEl.value;
-      window.speechSynthesis.speak(utterance);
-      setStatus("Speaking...");
-    });
-  }
 
-  if (micBtn) {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      micBtn.disabled = true;
-      micBtn.title = "Voice input not supported in this browser";
-    } else {
-      recognition = new SpeechRecognition();
-      recognition.continuous = false;
-      recognition.interimResults = false;
+      const text = sourceTextEl.value.trim();
+      if (!text) {
+        targetTextEl.value = "";
+        if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
+        setBannerStatus("Ready.", "ok", "READY");
+        if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
+        return;
+      }
 
-      recognition.onresult = (event) => {
-        const transcript = event.results[0][0].transcript;
+      const src = sourceLangEl.value;
+      const tgt = targetLangEl.value;
+
+      if (text.length > LONG_DOC_WARNING_CHARS) {
+        const chunks = chunkText(text, GOOGLE_CHUNK_SIZE);
+        setBannerStatus(`Long document (${text.length} chars > 5000): translating in ${chunks.length} batches...`, "warn", "CHUNKING");
+      } else {
+        setBannerStatus("Translating...", "ok", "TRANSLATING");
+      }
+
+      const startTime = performance.now();
+      const result = await translator.translate({ text, src, tgt, glossary: loadGlossary() });
+
+      if (result.aborted) return;
+
+      if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+
+      if (result.status === "identical") {
+        targetTextEl.value = result.text;
+        setBannerStatus("Source and target languages are identical.", "warn", "IDENTICAL");
+        return;
+      }
+
+      if (result.status === "unavailable") {
+        targetTextEl.value = "";
+        setBannerStatus(result.error || "Translation unavailable.", "error", "UNAVAILABLE");
+        return;
+      }
+
+      if (result.status === "phrasebook") {
+        targetTextEl.value = result.text;
+        setBannerStatus("Source: Offline Phrasebook (limited vocabulary)", "warn", "PHRASEBOOK");
+        return;
+      }
+
+      targetTextEl.value = result.text;
+      if (detectedLangEl) {
+        detectedLangEl.textContent = result.detectedLang
+          ? `DETECTED: ${result.detectedLang.toUpperCase()}`
+          : "SOURCE";
+      }
+
+      const batchNote = result.chunkCount > 1 ? ` (${result.chunkCount} chunks)` : "";
+      const longWarn = text.length > LONG_DOC_WARNING_CHARS ? " — >5000 char document chunked" : "";
+      setBannerStatus(`Source: ${result.engine}${batchNote}${longWarn}`, text.length > LONG_DOC_WARNING_CHARS ? "warn" : "ok", result.engine.toUpperCase());
+      saveHistory({ src: result.detectedLang || src, tgt, source: text, target: result.text, engine: result.engine, ts: Date.now() });
+    }
+
+    function getHistory() {
+      try {
+        return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+      } catch {
+        return [];
+      }
+    }
+
+    function saveHistory(entry) {
+      const history = getHistory();
+      if (history.length > 0 && history[0].source === entry.source && history[0].tgt === entry.tgt) {
+        return;
+      }
+      history.unshift(entry);
+      if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+      } catch {
+        // Ignore storage quota errors
+      }
+      renderHistory();
+    }
+
+    function renderHistory() {
+      if (!historyListEl) return;
+      const history = getHistory();
+      historyListEl.innerHTML = "";
+      if (history.length === 0) {
+        const empty = document.createElement("li");
+        empty.className = "history-empty";
+        empty.textContent = "No translation history yet.";
+        historyListEl.appendChild(empty);
+        return;
+      }
+
+      history.forEach((item) => {
+        const li = document.createElement("li");
+        li.className = "history-item";
+        li.innerHTML = formatHistoryItemHtml(item);
+        li.addEventListener("click", () => {
+          activeSubtitleDoc = null;
+          activeTranslatedCues = null;
+          if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
+          if (sourceLangEl) sourceLangEl.value = item.src;
+          if (targetLangEl) targetLangEl.value = item.tgt;
+          if (sourceTextEl) sourceTextEl.value = item.source;
+          if (targetTextEl) targetTextEl.value = item.target;
+          updateCharCount();
+        });
+        historyListEl.appendChild(li);
+      });
+    }
+
+    if (sourceTextEl) {
+      sourceTextEl.addEventListener("input", () => {
+        if (activeSubtitleDoc) {
+          activeSubtitleDoc = null;
+          activeTranslatedCues = null;
+          if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
+        }
+        updateCharCount();
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(translateText, 450);
+      });
+    }
+
+    if (sourceLangEl) sourceLangEl.addEventListener("change", translateText);
+    if (targetLangEl) targetLangEl.addEventListener("change", translateText);
+
+    if (swapBtn) {
+      swapBtn.addEventListener("click", () => {
+        if (!sourceLangEl || !targetLangEl) return;
+        const guard = canSwapLanguages(sourceLangEl.value, targetLangEl.value);
+        if (!guard.ok) {
+          setBannerStatus(guard.reason, "warn", "WARNING");
+          return;
+        }
+        const tmpLang = sourceLangEl.value;
+        sourceLangEl.value = targetLangEl.value;
+        targetLangEl.value = tmpLang;
+
+        if (sourceTextEl && targetTextEl && targetTextEl.value && !activeSubtitleDoc) {
+          const tmpText = sourceTextEl.value;
+          sourceTextEl.value = targetTextEl.value;
+          targetTextEl.value = tmpText;
+          updateCharCount();
+        }
+        translateText();
+      });
+    }
+
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        if (!targetTextEl || !targetTextEl.value) return;
+        try {
+          await navigator.clipboard.writeText(targetTextEl.value);
+          setBannerStatus("Copied to clipboard!", "ok");
+        } catch {
+          targetTextEl.select();
+          document.execCommand("copy");
+          setBannerStatus("Copied to clipboard!", "ok");
+        }
+      });
+    }
+
+    if (speakBtn) {
+      speakBtn.addEventListener("click", () => {
+        if (!targetTextEl || !targetTextEl.value) return;
+        if (!("speechSynthesis" in window)) {
+          setBannerStatus("Text-to-speech not supported in this browser.", "warn");
+          return;
+        }
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(targetTextEl.value);
+        if (targetLangEl) utterance.lang = targetLangEl.value;
+        window.speechSynthesis.speak(utterance);
+        setBannerStatus("Speaking...", "ok");
+      });
+    }
+
+    if (micBtn) {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRecognition) {
+        micBtn.disabled = true;
+        micBtn.title = "Voice input not supported in this browser";
+      } else {
+        recognition = new SpeechRecognition();
+        recognition.continuous = false;
+        recognition.interimResults = false;
+
+        recognition.onresult = (event) => {
+          const transcript = event.results[0][0].transcript;
+          if (sourceTextEl) {
+            sourceTextEl.value = transcript;
+            updateCharCount();
+            translateText();
+          }
+        };
+
+        recognition.onend = () => {
+          isListening = false;
+          micBtn.classList.remove("listening");
+        };
+
+        recognition.onerror = () => {
+          isListening = false;
+          micBtn.classList.remove("listening");
+          setBannerStatus("Voice input error.", "error", "ERROR");
+        };
+
+        micBtn.addEventListener("click", () => {
+          if (isListening) {
+            recognition.stop();
+          } else {
+            const voiceCfg = resolveVoiceInputLang(sourceLangEl ? sourceLangEl.value : "en", navigator.language || "en-US");
+            recognition.lang = voiceCfg.lang;
+            try {
+              recognition.start();
+              isListening = true;
+              micBtn.classList.add("listening");
+              setBannerStatus(voiceCfg.warning || "Listening...", voiceCfg.warning ? "warn" : "ok");
+            } catch {
+              setBannerStatus("Could not start voice input.", "error");
+            }
+          }
+        });
+      }
+    }
+
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        activeSubtitleDoc = null;
+        activeTranslatedCues = null;
+        if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
+        if (sourceTextEl) sourceTextEl.value = "";
+        if (targetTextEl) targetTextEl.value = "";
+        if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
+        updateCharCount();
+        setBannerStatus("Ready.", "ok", "READY");
+        if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
+      });
+    }
+
+    // --- Media Upload (.txt, .md, .srt, .vtt, .json, audio/*, video/*) ---
+    function clearMediaPreview() {
+      if (activeMediaUrl) {
+        URL.revokeObjectURL(activeMediaUrl);
+        activeMediaUrl = null;
+      }
+      if (mediaPlayerWrapEl) mediaPlayerWrapEl.innerHTML = "";
+      if (mediaFileNameEl) mediaFileNameEl.textContent = "";
+      if (mediaPreviewEl) mediaPreviewEl.classList.add("hidden");
+      if (mediaUploadEl) mediaUploadEl.value = "";
+      if (sourceTextEl) {
+        sourceTextEl.placeholder = "Enter text or activate neural voice input...";
+      }
+    }
+
+    function extractJsonText(raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        const strings = [];
+        const walk = (node) => {
+          if (typeof node === "string") {
+            const t = node.trim();
+            if (t) strings.push(t);
+          } else if (Array.isArray(node)) {
+            node.forEach(walk);
+          } else if (node && typeof node === "object") {
+            Object.values(node).forEach(walk);
+          }
+        };
+        walk(parsed);
+        return strings.length > 0 ? strings.join("\n") : JSON.stringify(parsed, null, 2);
+      } catch {
+        return raw;
+      }
+    }
+
+    async function handleMediaFile(file) {
+      if (!file) return;
+      clearMediaPreview();
+      activeSubtitleDoc = null;
+      activeTranslatedCues = null;
+      if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
+
+      const name = file.name || "media";
+      const ext = name.split(".").pop().toLowerCase();
+      const isAudio = file.type.startsWith("audio/");
+      const isVideo = file.type.startsWith("video/");
+
+      if (isAudio || isVideo) {
+        activeMediaUrl = URL.createObjectURL(file);
+        if (mediaFileNameEl) mediaFileNameEl.textContent = `${isAudio ? "AUDIO" : "VIDEO"} // ${name}`;
+        if (mediaPlayerWrapEl) {
+          const player = document.createElement(isAudio ? "audio" : "video");
+          player.controls = true;
+          player.src = activeMediaUrl;
+          mediaPlayerWrapEl.appendChild(player);
+        }
+        if (mediaPreviewEl) mediaPreviewEl.classList.remove("hidden");
         if (sourceTextEl) {
-          sourceTextEl.value = transcript;
+          sourceTextEl.placeholder = "Enter or paste transcript for this media to translate...";
+          sourceTextEl.focus();
+        }
+        setBannerStatus(`Loaded ${name} — enter transcript to translate.`, "ok");
+        return;
+      }
+
+      if (ext === "srt" || ext === "vtt") {
+        const raw = await file.text();
+        activeSubtitleDoc = parseSubtitles(raw, ext);
+        activeSubtitleFileName = name;
+        if (exportSubtitlesBtn) exportSubtitlesBtn.classList.remove("hidden");
+        if (sourceTextEl) {
+          sourceTextEl.value = activeSubtitleDoc.cues.map((c) => c.text).join("\n\n");
+          updateCharCount();
+        }
+        await translateSubtitlesDoc();
+        return;
+      }
+
+      if (["txt", "md", "json"].includes(ext) || file.type.startsWith("text/")) {
+        const raw = await file.text();
+        const extracted = ext === "json" ? extractJsonText(raw) : raw;
+        if (sourceTextEl) {
+          sourceTextEl.value = extracted;
           updateCharCount();
           translateText();
         }
-      };
+        setBannerStatus(`Loaded ${name}${extracted.length > LONG_DOC_WARNING_CHARS ? " (>5000 chars: chunked mode)" : ""}`, extracted.length > LONG_DOC_WARNING_CHARS ? "warn" : "ok");
+        return;
+      }
 
-      recognition.onend = () => {
-        isListening = false;
-        micBtn.classList.remove("listening");
-      };
+      setBannerStatus(`Unsupported file type: .${ext}`, "error", "UNSUPPORTED");
+    }
 
-      recognition.onerror = () => {
-        isListening = false;
-        micBtn.classList.remove("listening");
-        setStatus("Voice input error.");
-      };
+    if (mediaUploadBtn && mediaUploadEl) {
+      mediaUploadBtn.addEventListener("click", () => mediaUploadEl.click());
+      mediaUploadEl.addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) handleMediaFile(file);
+      });
+    }
 
-      micBtn.addEventListener("click", () => {
-        if (isListening) {
-          recognition.stop();
-        } else {
-          if (sourceLangEl) recognition.lang = sourceLangEl.value;
-          try {
-            recognition.start();
-            isListening = true;
-            micBtn.classList.add("listening");
-            setStatus("Listening...");
-          } catch {
-            setStatus("Could not start voice input.");
+    if (mediaClearBtn) {
+      mediaClearBtn.addEventListener("click", clearMediaPreview);
+    }
+
+    if (exportSubtitlesBtn) {
+      exportSubtitlesBtn.addEventListener("click", () => {
+        if (!activeSubtitleDoc) return;
+        const output = exportSubtitles(activeSubtitleDoc, activeTranslatedCues);
+        const ext = activeSubtitleDoc.format;
+        const base = activeSubtitleFileName.replace(/\.(srt|vtt)$/i, "") || "subtitles";
+        const tgt = targetLangEl ? targetLangEl.value : "translated";
+        const blob = new Blob([output], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${base}.${tgt}.${ext}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setBannerStatus(`Exported ${base}.${tgt}.${ext} with timestamps preserved.`, "ok");
+      });
+    }
+
+    // --- Language Palette (Ctrl+K) ---
+    function renderPaletteList(query = "") {
+      if (!paletteListEl) return;
+      const q = query.trim().toLowerCase();
+      const sourceOptions = paletteMode === "source"
+        ? [{ code: "auto", name: "Auto-Detect", native: "Detect" }, ...LANGUAGES]
+        : LANGUAGES;
+      const filtered = sourceOptions.filter(
+        (l) =>
+          l.name.toLowerCase().includes(q) ||
+          l.native.toLowerCase().includes(q) ||
+          l.code.toLowerCase().includes(q)
+      );
+      paletteListEl.innerHTML = "";
+      filtered.forEach((lang) => {
+        const li = document.createElement("li");
+        li.className = "palette-item";
+        li.setAttribute("role", "option");
+        li.innerHTML = `<span>${escapeHtml(lang.name)} <small>(${escapeHtml(lang.native)})</small></span><code>${escapeHtml(lang.code)}</code>`;
+        li.addEventListener("click", () => {
+          if (paletteMode === "source" && sourceLangEl) {
+            sourceLangEl.value = lang.code;
+          } else if (paletteMode === "target" && targetLangEl) {
+            targetLangEl.value = lang.code;
           }
-        }
+          closePalette();
+          translateText();
+        });
+        paletteListEl.appendChild(li);
       });
     }
-  }
 
-  if (clearBtn) {
-    clearBtn.addEventListener("click", () => {
-      if (sourceTextEl) sourceTextEl.value = "";
-      if (targetTextEl) targetTextEl.value = "";
-      updateCharCount();
-      setStatus("READY");
-      if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
-    });
-  }
-
-  // --- Media Upload (.txt, .md, .srt, .vtt, .json, audio/*, video/*) ---
-  function clearMediaPreview() {
-    if (activeMediaUrl) {
-      URL.revokeObjectURL(activeMediaUrl);
-      activeMediaUrl = null;
-    }
-    if (mediaPlayerWrapEl) mediaPlayerWrapEl.innerHTML = "";
-    if (mediaFileNameEl) mediaFileNameEl.textContent = "";
-    if (mediaPreviewEl) mediaPreviewEl.classList.add("hidden");
-    if (mediaUploadEl) mediaUploadEl.value = "";
-    if (sourceTextEl) {
-      sourceTextEl.placeholder = "Enter text or activate neural voice input...";
-    }
-  }
-
-  function extractSubtitles(raw) {
-    return raw
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .filter((line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return false;
-        if (/^WEBVTT/i.test(trimmed)) return false;
-        if (/^NOTE\b/i.test(trimmed)) return false;
-        if (/^\d+$/.test(trimmed)) return false;
-        if (/-->/.test(trimmed)) return false;
-        return true;
-      })
-      .map((line) => line.replace(/<[^>]+>/g, "").trim())
-      .filter(Boolean)
-      .join("\n");
-  }
-
-  function extractJsonText(raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      const strings = [];
-      const walk = (node) => {
-        if (typeof node === "string") {
-          const t = node.trim();
-          if (t) strings.push(t);
-        } else if (Array.isArray(node)) {
-          node.forEach(walk);
-        } else if (node && typeof node === "object") {
-          Object.values(node).forEach(walk);
-        }
-      };
-      walk(parsed);
-      return strings.length > 0 ? strings.join("\n") : JSON.stringify(parsed, null, 2);
-    } catch {
-      return raw;
-    }
-  }
-
-  async function handleMediaFile(file) {
-    if (!file) return;
-    clearMediaPreview();
-
-    const name = file.name || "media";
-    const ext = name.split(".").pop().toLowerCase();
-    const isAudio = file.type.startsWith("audio/");
-    const isVideo = file.type.startsWith("video/");
-
-    if (isAudio || isVideo) {
-      activeMediaUrl = URL.createObjectURL(file);
-      if (mediaFileNameEl) mediaFileNameEl.textContent = `${isAudio ? "AUDIO" : "VIDEO"} // ${name}`;
-      if (mediaPlayerWrapEl) {
-        const player = document.createElement(isAudio ? "audio" : "video");
-        player.controls = true;
-        player.src = activeMediaUrl;
-        mediaPlayerWrapEl.appendChild(player);
+    function openPalette() {
+      if (!langPaletteEl) return;
+      langPaletteEl.classList.remove("hidden");
+      if (paletteSearchEl) {
+        paletteSearchEl.value = "";
+        renderPaletteList("");
+        paletteSearchEl.focus();
       }
-      if (mediaPreviewEl) mediaPreviewEl.classList.remove("hidden");
-      if (sourceTextEl) {
-        sourceTextEl.placeholder = "Enter or paste transcript for this media to translate...";
-        sourceTextEl.focus();
-      }
-      setStatus(`Loaded ${name} — enter transcript to translate`);
-      return;
     }
 
-    if (["txt", "md", "srt", "vtt", "json"].includes(ext) || file.type.startsWith("text/")) {
-      const raw = await file.text();
-      let extracted = raw;
-      if (ext === "srt" || ext === "vtt") {
-        extracted = extractSubtitles(raw);
-      } else if (ext === "json") {
-        extracted = extractJsonText(raw);
-      }
-      if (sourceTextEl) {
-        sourceTextEl.value = extracted.slice(0, 5000);
-        updateCharCount();
-        translateText();
-      }
-      setStatus(`Loaded ${name}`);
-      return;
+    function closePalette() {
+      if (!langPaletteEl) return;
+      langPaletteEl.classList.add("hidden");
     }
 
-    setStatus(`Unsupported file type: .${ext}`);
-  }
-
-  if (mediaUploadBtn && mediaUploadEl) {
-    mediaUploadBtn.addEventListener("click", () => mediaUploadEl.click());
-    mediaUploadEl.addEventListener("change", (e) => {
-      const file = e.target.files && e.target.files[0];
-      if (file) handleMediaFile(file);
-    });
-  }
-
-  if (mediaClearBtn) {
-    mediaClearBtn.addEventListener("click", clearMediaPreview);
-  }
-
-  // --- Language Palette (Ctrl+K) ---
-  function renderPaletteList(query = "") {
-    if (!paletteListEl) return;
-    const q = query.trim().toLowerCase();
-    const filtered = LANGUAGES.filter(
-      (l) =>
-        l.name.toLowerCase().includes(q) ||
-        l.native.toLowerCase().includes(q) ||
-        l.code.toLowerCase().includes(q)
-    );
-    paletteListEl.innerHTML = "";
-    filtered.forEach((lang) => {
-      const li = document.createElement("li");
-      li.className = "palette-item";
-      li.setAttribute("role", "option");
-      li.innerHTML = `<span>${escapeHtml(lang.name)} <small>(${escapeHtml(lang.native)})</small></span><code>${escapeHtml(lang.code)}</code>`;
-      li.addEventListener("click", () => {
-        if (paletteMode === "source" && sourceLangEl) {
-          sourceLangEl.value = lang.code;
-        } else if (paletteMode === "target" && targetLangEl) {
-          targetLangEl.value = lang.code;
-        }
-        closePalette();
-        translateText();
+    if (paletteTrigger) paletteTrigger.addEventListener("click", openPalette);
+    if (paletteCloseBtn) paletteCloseBtn.addEventListener("click", closePalette);
+    if (langPaletteEl) {
+      langPaletteEl.addEventListener("click", (e) => {
+        if (e.target === langPaletteEl) closePalette();
       });
-      paletteListEl.appendChild(li);
-    });
-  }
-
-  function openPalette() {
-    if (!langPaletteEl) return;
-    langPaletteEl.classList.remove("hidden");
+    }
     if (paletteSearchEl) {
-      paletteSearchEl.value = "";
-      renderPaletteList("");
-      paletteSearchEl.focus();
+      paletteSearchEl.addEventListener("input", (e) => renderPaletteList(e.target.value));
     }
-  }
-
-  function closePalette() {
-    if (!langPaletteEl) return;
-    langPaletteEl.classList.add("hidden");
-  }
-
-  if (paletteTrigger) paletteTrigger.addEventListener("click", openPalette);
-  if (paletteCloseBtn) paletteCloseBtn.addEventListener("click", closePalette);
-  if (langPaletteEl) {
-    langPaletteEl.addEventListener("click", (e) => {
-      if (e.target === langPaletteEl) closePalette();
-    });
-  }
-  if (paletteSearchEl) {
-    paletteSearchEl.addEventListener("input", (e) => renderPaletteList(e.target.value));
-  }
-  if (paletteModeSourceBtn && paletteModeTargetBtn) {
-    paletteModeSourceBtn.addEventListener("click", () => {
-      paletteMode = "source";
-      paletteModeSourceBtn.classList.add("active");
-      paletteModeTargetBtn.classList.remove("active");
-    });
-    paletteModeTargetBtn.addEventListener("click", () => {
-      paletteMode = "target";
-      paletteModeTargetBtn.classList.add("active");
-      paletteModeSourceBtn.classList.remove("active");
-    });
-  }
-  document.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      if (langPaletteEl && langPaletteEl.classList.contains("hidden")) {
-        openPalette();
-      } else {
+    if (paletteModeSourceBtn && paletteModeTargetBtn) {
+      paletteModeSourceBtn.addEventListener("click", () => {
+        paletteMode = "source";
+        paletteModeSourceBtn.classList.add("active");
+        paletteModeTargetBtn.classList.remove("active");
+        renderPaletteList(paletteSearchEl ? paletteSearchEl.value : "");
+      });
+      paletteModeTargetBtn.addEventListener("click", () => {
+        paletteMode = "target";
+        paletteModeTargetBtn.classList.add("active");
+        paletteModeSourceBtn.classList.remove("active");
+        renderPaletteList(paletteSearchEl ? paletteSearchEl.value : "");
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (langPaletteEl && langPaletteEl.classList.contains("hidden")) {
+          openPalette();
+        } else {
+          closePalette();
+        }
+      } else if (e.key === "Escape" && langPaletteEl && !langPaletteEl.classList.contains("hidden")) {
         closePalette();
       }
-    } else if (e.key === "Escape" && langPaletteEl && !langPaletteEl.classList.contains("hidden")) {
-      closePalette();
-    }
-  });
-
-  if (exportHistoryBtn) {
-    exportHistoryBtn.addEventListener("click", () => {
-      const history = getHistory();
-      const blob = new Blob([JSON.stringify(history, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "babel-translate-history.json";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setStatus("Exported translation history as JSON");
     });
-  }
 
-  if (clearHistoryBtn) {
-    clearHistoryBtn.addEventListener("click", () => {
-      localStorage.removeItem(HISTORY_KEY);
-      renderHistory();
-    });
-  }
-
-  const glossaryListEl = document.getElementById("glossary-list");
-  const glossarySourceEl = document.getElementById("glossary-source-input");
-  const glossaryTargetEl = document.getElementById("glossary-target-input");
-  const addGlossaryBtn = document.getElementById("add-glossary-btn");
-
-  function renderGlossary() {
-    if (!glossaryListEl) return;
-    const glossary = loadGlossary();
-    if (!glossary.length) {
-      glossaryListEl.innerHTML = `<li class="history-empty">No glossary terms defined yet.</li>`;
-      return;
+    if (exportHistoryBtn) {
+      exportHistoryBtn.addEventListener("click", () => {
+        const history = getHistory();
+        const blob = new Blob([JSON.stringify(history, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "babel-translate-history.json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setBannerStatus("Exported translation history as JSON.", "ok");
+      });
     }
-    glossaryListEl.innerHTML = "";
-    glossary.forEach((entry, idx) => {
-      const li = document.createElement("li");
-      li.className = "history-item";
-      const targetLabel = entry.target && entry.target !== entry.source ? entry.target : `${entry.source} (protected)`;
-      li.innerHTML = `<span><strong>${entry.source}</strong> → ${targetLabel}</span>`;
-      const removeBtn = document.createElement("button");
-      removeBtn.type = "button";
-      removeBtn.className = "btn-ghost btn-sm";
-      removeBtn.textContent = "Remove";
-      removeBtn.addEventListener("click", () => {
-        const next = loadGlossary().filter((_, i) => i !== idx);
-        saveGlossary(next);
+
+    if (clearHistoryBtn) {
+      clearHistoryBtn.addEventListener("click", () => {
+        localStorage.removeItem(HISTORY_KEY);
+        renderHistory();
+      });
+    }
+
+    const glossaryListEl = document.getElementById("glossary-list");
+    const glossarySourceEl = document.getElementById("glossary-source-input");
+    const glossaryTargetEl = document.getElementById("glossary-target-input");
+    const addGlossaryBtn = document.getElementById("add-glossary-btn");
+
+    function renderGlossary() {
+      if (!glossaryListEl) return;
+      const glossary = loadGlossary();
+      if (!glossary.length) {
+        glossaryListEl.innerHTML = `<li class="history-empty">No glossary terms defined yet.</li>`;
+        return;
+      }
+      glossaryListEl.innerHTML = "";
+      glossary.forEach((entry, idx) => {
+        const li = document.createElement("li");
+        li.className = "history-item";
+        li.innerHTML = formatGlossaryItemHtml(entry);
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "btn-ghost btn-sm";
+        removeBtn.textContent = "Remove";
+        removeBtn.addEventListener("click", () => {
+          const next = loadGlossary().filter((_, i) => i !== idx);
+          saveGlossary(next);
+          renderGlossary();
+        });
+        li.appendChild(removeBtn);
+        glossaryListEl.appendChild(li);
+      });
+    }
+
+    if (addGlossaryBtn) {
+      addGlossaryBtn.addEventListener("click", () => {
+        const source = String(glossarySourceEl ? glossarySourceEl.value : "").trim();
+        const target = String(glossaryTargetEl ? glossaryTargetEl.value : "").trim() || source;
+        if (!source) return;
+        const glossary = loadGlossary().filter((item) => item.source.toLowerCase() !== source.toLowerCase());
+        glossary.unshift({ source, target });
+        saveGlossary(glossary);
+        if (glossarySourceEl) glossarySourceEl.value = "";
+        if (glossaryTargetEl) glossaryTargetEl.value = "";
         renderGlossary();
       });
-      li.appendChild(removeBtn);
-      glossaryListEl.appendChild(li);
-    });
-  }
+    }
 
-  if (addGlossaryBtn) {
-    addGlossaryBtn.addEventListener("click", () => {
-      const source = String(glossarySourceEl ? glossarySourceEl.value : "").trim();
-      const target = String(glossaryTargetEl ? glossaryTargetEl.value : "").trim() || source;
-      if (!source) return;
-      const glossary = loadGlossary().filter((item) => item.source.toLowerCase() !== source.toLowerCase());
-      glossary.unshift({ source, target });
-      saveGlossary(glossary);
-      if (glossarySourceEl) glossarySourceEl.value = "";
-      if (glossaryTargetEl) glossaryTargetEl.value = "";
-      renderGlossary();
-    });
-  }
-
-  populateLanguages();
-  updateCharCount();
-  renderHistory();
-  renderGlossary();
-});
+    populateLanguages();
+    updateCharCount();
+    renderHistory();
+    renderGlossary();
+  });
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { applyGlossary, loadGlossary, saveGlossary };
+  module.exports = {
+    LANGUAGES,
+    LONG_DOC_WARNING_CHARS,
+    escapeHtml,
+    formatGlossaryItemHtml,
+    formatHistoryItemHtml,
+    loadGlossary,
+    saveGlossary,
+    protectWithGlossary,
+    restoreGlossary,
+    applyGlossary,
+    canSwapLanguages,
+    resolveVoiceInputLang,
+    offlineFallback,
+    chunkText,
+    parseSubtitles,
+    exportSubtitles,
+    fetchWithTimeoutAndRetry,
+    createTranslator
+  };
 }
