@@ -59,6 +59,14 @@
             <span class="pane-badge" id="detected-lang">SOURCE</span>
           </div>
 
+          <div id="media-preview" class="media-preview hidden" aria-live="polite">
+            <div class="media-preview-header">
+              <span id="media-file-name" class="media-file-name"></span>
+              <button type="button" id="media-clear-btn" class="btn-icon btn-sm" title="Remove Media" aria-label="Remove Media">✕</button>
+            </div>
+            <div id="media-player-wrap" class="media-player-wrap"></div>
+          </div>
+
           <div class="textarea-wrap">
             <textarea
               id="source-text"
@@ -78,6 +86,21 @@
                   <line x1="12" x2="12" y1="19" y2="22" />
                 </svg>
                 <span>Voice</span>
+              </button>
+              <input
+                type="file"
+                id="media-upload"
+                accept=".txt,.md,.srt,.vtt,.json,audio/*,video/*"
+                class="sr-only"
+                aria-label="Upload Media"
+              />
+              <button type="button" id="media-upload-btn" class="btn-icon" title="Upload Media (.txt, .md, .srt, .vtt, .json, audio, video)" aria-label="Upload Media">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" x2="12" y1="3" y2="15" />
+                </svg>
+                <span>Media</span>
               </button>
               <button type="button" id="clear-btn" class="btn-icon" title="Clear Source Text" aria-label="Clear Source Text">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -122,6 +145,14 @@
               </select>
             </div>
             <span class="pane-badge pane-badge-violet" id="translation-status">READY</span>
+          </div>
+
+          <div id="media-preview" class="media-preview hidden" aria-live="polite">
+            <div class="media-preview-header">
+              <span id="media-file-name" class="media-file-name"></span>
+              <button type="button" id="media-clear-btn" class="btn-icon btn-sm" title="Remove Media" aria-label="Remove Media">✕</button>
+            </div>
+            <div id="media-player-wrap" class="media-player-wrap"></div>
           </div>
 
           <div class="textarea-wrap">

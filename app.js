@@ -142,10 +142,30 @@ document.addEventListener("DOMContentLoaded", () => {
   const clearHistoryBtn = document.getElementById("clear-history-btn");
   const charCountEl = document.getElementById("char-count");
   const statusEl = document.getElementById("status-msg") || document.getElementById("translation-status");
+  const latencyBadgeEl = document.getElementById("latency-badge");
+
+  // Media upload elements
+  const mediaUploadEl = document.getElementById("media-upload");
+  const mediaUploadBtn = document.getElementById("media-upload-btn");
+  const mediaPreviewEl = document.getElementById("media-preview");
+  const mediaFileNameEl = document.getElementById("media-file-name");
+  const mediaPlayerWrapEl = document.getElementById("media-player-wrap");
+  const mediaClearBtn = document.getElementById("media-clear-btn");
+
+  // Language palette elements
+  const paletteTrigger = document.getElementById("palette-trigger");
+  const langPaletteEl = document.getElementById("lang-palette");
+  const paletteCloseBtn = document.getElementById("palette-close");
+  const paletteSearchEl = document.getElementById("palette-search");
+  const paletteListEl = document.getElementById("palette-list");
+  const paletteModeSourceBtn = document.getElementById("palette-mode-source");
+  const paletteModeTargetBtn = document.getElementById("palette-mode-target");
 
   let debounceTimer = null;
   let recognition = null;
   let isListening = false;
+  let activeMediaUrl = null;
+  let paletteMode = "source";
 
   function setStatus(msg) {
     if (statusEl) statusEl.textContent = msg;
@@ -187,7 +207,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const text = sourceTextEl.value.trim();
     if (!text) {
       targetTextEl.value = "";
-      setStatus("");
+      setStatus("READY");
+      if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
       return;
     }
 
@@ -197,10 +218,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (src === tgt) {
       targetTextEl.value = text;
       setStatus("Source and target languages are identical.");
+      if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
       return;
     }
 
     setStatus("Translating...");
+    const startTime = performance.now();
     try {
       const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
       const res = await fetch(url);
@@ -211,6 +234,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const translated = data.responseData.translatedText;
         targetTextEl.value = translated;
         setStatus("Translated via MyMemory");
+        if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
         saveHistory({ src, tgt, source: text, target: translated, ts: Date.now() });
       } else {
         throw new Error("Invalid API response");
@@ -219,6 +243,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const fallback = offlineFallback(text, src, tgt);
       targetTextEl.value = fallback;
       setStatus("Offline fallback used (network unavailable)");
+      if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
     }
   }
 
@@ -383,10 +408,14 @@ document.addEventListener("DOMContentLoaded", () => {
           recognition.stop();
         } else {
           if (sourceLangEl) recognition.lang = sourceLangEl.value;
-          recognition.start();
-          isListening = true;
-          micBtn.classList.add("listening");
-          setStatus("Listening...");
+          try {
+            recognition.start();
+            isListening = true;
+            micBtn.classList.add("listening");
+            setStatus("Listening...");
+          } catch {
+            setStatus("Could not start voice input.");
+          }
         }
       });
     }
@@ -397,9 +426,202 @@ document.addEventListener("DOMContentLoaded", () => {
       if (sourceTextEl) sourceTextEl.value = "";
       if (targetTextEl) targetTextEl.value = "";
       updateCharCount();
-      setStatus("");
+      setStatus("READY");
+      if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
     });
   }
+
+  // --- Media Upload (.txt, .md, .srt, .vtt, .json, audio/*, video/*) ---
+  function clearMediaPreview() {
+    if (activeMediaUrl) {
+      URL.revokeObjectURL(activeMediaUrl);
+      activeMediaUrl = null;
+    }
+    if (mediaPlayerWrapEl) mediaPlayerWrapEl.innerHTML = "";
+    if (mediaFileNameEl) mediaFileNameEl.textContent = "";
+    if (mediaPreviewEl) mediaPreviewEl.classList.add("hidden");
+    if (mediaUploadEl) mediaUploadEl.value = "";
+    if (sourceTextEl) {
+      sourceTextEl.placeholder = "Enter text or activate neural voice input...";
+    }
+  }
+
+  function extractSubtitles(raw) {
+    return raw
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        if (/^WEBVTT/i.test(trimmed)) return false;
+        if (/^NOTE\b/i.test(trimmed)) return false;
+        if (/^\d+$/.test(trimmed)) return false;
+        if (/-->/.test(trimmed)) return false;
+        return true;
+      })
+      .map((line) => line.replace(/<[^>]+>/g, "").trim())
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  function extractJsonText(raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      const strings = [];
+      const walk = (node) => {
+        if (typeof node === "string") {
+          const t = node.trim();
+          if (t) strings.push(t);
+        } else if (Array.isArray(node)) {
+          node.forEach(walk);
+        } else if (node && typeof node === "object") {
+          Object.values(node).forEach(walk);
+        }
+      };
+      walk(parsed);
+      return strings.length > 0 ? strings.join("\n") : JSON.stringify(parsed, null, 2);
+    } catch {
+      return raw;
+    }
+  }
+
+  async function handleMediaFile(file) {
+    if (!file) return;
+    clearMediaPreview();
+
+    const name = file.name || "media";
+    const ext = name.split(".").pop().toLowerCase();
+    const isAudio = file.type.startsWith("audio/");
+    const isVideo = file.type.startsWith("video/");
+
+    if (isAudio || isVideo) {
+      activeMediaUrl = URL.createObjectURL(file);
+      if (mediaFileNameEl) mediaFileNameEl.textContent = `${isAudio ? "AUDIO" : "VIDEO"} // ${name}`;
+      if (mediaPlayerWrapEl) {
+        const player = document.createElement(isAudio ? "audio" : "video");
+        player.controls = true;
+        player.src = activeMediaUrl;
+        mediaPlayerWrapEl.appendChild(player);
+      }
+      if (mediaPreviewEl) mediaPreviewEl.classList.remove("hidden");
+      if (sourceTextEl) {
+        sourceTextEl.placeholder = "Enter or paste transcript for this media to translate...";
+        sourceTextEl.focus();
+      }
+      setStatus(`Loaded ${name} — enter transcript to translate`);
+      return;
+    }
+
+    if (["txt", "md", "srt", "vtt", "json"].includes(ext) || file.type.startsWith("text/")) {
+      const raw = await file.text();
+      let extracted = raw;
+      if (ext === "srt" || ext === "vtt") {
+        extracted = extractSubtitles(raw);
+      } else if (ext === "json") {
+        extracted = extractJsonText(raw);
+      }
+      if (sourceTextEl) {
+        sourceTextEl.value = extracted.slice(0, 5000);
+        updateCharCount();
+        translateText();
+      }
+      setStatus(`Loaded ${name}`);
+      return;
+    }
+
+    setStatus(`Unsupported file type: .${ext}`);
+  }
+
+  if (mediaUploadBtn && mediaUploadEl) {
+    mediaUploadBtn.addEventListener("click", () => mediaUploadEl.click());
+    mediaUploadEl.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) handleMediaFile(file);
+    });
+  }
+
+  if (mediaClearBtn) {
+    mediaClearBtn.addEventListener("click", clearMediaPreview);
+  }
+
+  // --- Language Palette (Ctrl+K) ---
+  function renderPaletteList(query = "") {
+    if (!paletteListEl) return;
+    const q = query.trim().toLowerCase();
+    const filtered = LANGUAGES.filter(
+      (l) =>
+        l.name.toLowerCase().includes(q) ||
+        l.native.toLowerCase().includes(q) ||
+        l.code.toLowerCase().includes(q)
+    );
+    paletteListEl.innerHTML = "";
+    filtered.forEach((lang) => {
+      const li = document.createElement("li");
+      li.className = "palette-item";
+      li.setAttribute("role", "option");
+      li.innerHTML = `<span>${escapeHtml(lang.name)} <small>(${escapeHtml(lang.native)})</small></span><code>${escapeHtml(lang.code)}</code>`;
+      li.addEventListener("click", () => {
+        if (paletteMode === "source" && sourceLangEl) {
+          sourceLangEl.value = lang.code;
+        } else if (paletteMode === "target" && targetLangEl) {
+          targetLangEl.value = lang.code;
+        }
+        closePalette();
+        translateText();
+      });
+      paletteListEl.appendChild(li);
+    });
+  }
+
+  function openPalette() {
+    if (!langPaletteEl) return;
+    langPaletteEl.classList.remove("hidden");
+    if (paletteSearchEl) {
+      paletteSearchEl.value = "";
+      renderPaletteList("");
+      paletteSearchEl.focus();
+    }
+  }
+
+  function closePalette() {
+    if (!langPaletteEl) return;
+    langPaletteEl.classList.add("hidden");
+  }
+
+  if (paletteTrigger) paletteTrigger.addEventListener("click", openPalette);
+  if (paletteCloseBtn) paletteCloseBtn.addEventListener("click", closePalette);
+  if (langPaletteEl) {
+    langPaletteEl.addEventListener("click", (e) => {
+      if (e.target === langPaletteEl) closePalette();
+    });
+  }
+  if (paletteSearchEl) {
+    paletteSearchEl.addEventListener("input", (e) => renderPaletteList(e.target.value));
+  }
+  if (paletteModeSourceBtn && paletteModeTargetBtn) {
+    paletteModeSourceBtn.addEventListener("click", () => {
+      paletteMode = "source";
+      paletteModeSourceBtn.classList.add("active");
+      paletteModeTargetBtn.classList.remove("active");
+    });
+    paletteModeTargetBtn.addEventListener("click", () => {
+      paletteMode = "target";
+      paletteModeTargetBtn.classList.add("active");
+      paletteModeSourceBtn.classList.remove("active");
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (langPaletteEl && langPaletteEl.classList.contains("hidden")) {
+        openPalette();
+      } else {
+        closePalette();
+      }
+    } else if (e.key === "Escape" && langPaletteEl && !langPaletteEl.classList.contains("hidden")) {
+      closePalette();
+    }
+  });
 
   if (clearHistoryBtn) {
     clearHistoryBtn.addEventListener("click", () => {
