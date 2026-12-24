@@ -106,6 +106,22 @@ test("MyMemory non-200 responseStatus inside HTTP 200 JSON is rejected and does 
   assert.equal(res.status, "unavailable");
   assert.equal(res.text, "");
   assert.match(res.error, /MyMemory rejected request/);
+
+  // Empty translatedText with responseStatus 200 must also be rejected
+  const emptyTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes("translate.googleapis.com")) return { ok: false, status: 500 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ responseStatus: 200, responseData: { translatedText: "" } })
+      };
+    }
+  });
+  const emptyRes = await emptyTranslator.translate({ text: "untranslated custom phrase", src: "en", tgt: "es" });
+  assert.equal(emptyRes.status, "unavailable");
+  assert.equal(emptyRes.text, "");
 });
 
 test("Placeholder-based pre/post-translation glossary preservation protects terms across MT", async () => {
@@ -233,6 +249,25 @@ test("Long document (>5000 chars) chunked batching splits and translates cleanly
   assert.equal(res.status, "ok");
   assert.equal(res.chunkCount, apiCalls);
   assert.equal(res.text, longText);
+
+  // Preserve chunk boundary whitespace when MT strips trailing newlines/spaces, and never split inside glossary placeholders
+  const spacelessWithGlossary = "A".repeat(1494) + "Aether OS" + "B".repeat(200);
+  const { maskedText } = app.protectWithGlossary(spacelessWithGlossary, [{ source: "Aether OS", target: "Aether OS" }]);
+  const safeChunks = app.chunkText(maskedText, 1500);
+  assert.equal(safeChunks.join(""), maskedText);
+  assert.ok(safeChunks.every((c) => !/__BABEL_TERM_\d*$/.test(c)), "chunkText must not split inside a placeholder");
+
+  const paraDoc = `${"Paragraph one sentence. ".repeat(64).trim()}\n\n${"Paragraph two sentence. ".repeat(20).trim()}`;
+  const paraTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      const q = new URL(url).searchParams.get("q").trim(); // simulate MT trimming trailing \n\n
+      return { ok: true, status: 200, json: async () => [[[q]], null, "en"] };
+    }
+  });
+  const paraRes = await paraTranslator.translate({ text: paraDoc, src: "en", tgt: "es" });
+  assert.equal(paraRes.status, "ok");
+  assert.ok(paraRes.text.includes("\n\n"), "chunked translation should preserve paragraph breaks stripped by MT");
 });
 
 test("SRT and VTT round-trip preserves cue IDs, timestamps, and settings", () => {
@@ -276,4 +311,9 @@ test("SRT and VTT round-trip preserves cue IDs, timestamps, and settings", () =>
 
   const exportedVtt = app.exportSubtitles(parsedVtt, ["Primer subtítulo", "Segundo subtítulo"]);
   assert.match(exportedVtt, /^WEBVTT - Demo Track\n\nintro\n00:00\.500 --> 00:02\.000 align:start position:10%\nPrimer subtítulo\n\n00:02\.500 --> 00:04\.000\nSegundo subtítulo\n$/);
+
+  const shortHourSrt = "1\n0:00:01,000 --> 0:00:03,000\nHi\n";
+  const parsedShort = app.parseSubtitles(shortHourSrt, "srt");
+  assert.equal(parsedShort.cues.length, 1);
+  assert.equal(parsedShort.cues[0].start, "0:00:01,000");
 });

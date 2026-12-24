@@ -284,6 +284,16 @@ function chunkText(text, maxChars = GOOGLE_CHUNK_SIZE) {
     else if (spaceIdx > maxChars * 0.3) splitIdx = spaceIdx + 1;
     else splitIdx = maxChars;
 
+    // Never split inside a __BABEL_TERM_N__ glossary placeholder
+    for (const m of remaining.matchAll(/__BABEL_TERM_\d+__/g)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (splitIdx > start && splitIdx < end) {
+        splitIdx = start > 0 ? start : end;
+        break;
+      }
+    }
+
     chunks.push(remaining.slice(0, splitIdx));
     remaining = remaining.slice(splitIdx);
   }
@@ -293,7 +303,7 @@ function chunkText(text, maxChars = GOOGLE_CHUNK_SIZE) {
 }
 
 // Timestamp-preserving SRT / VTT parser and exporter
-const TIMESTAMP_LINE_RE = /^(\d{2}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})(?:\s+(.*))?$/;
+const TIMESTAMP_LINE_RE = /^(\d{1,3}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{1,3}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})(?:\s+(.*))?$/;
 
 function parseSubtitles(raw, formatHint = "") {
   const normalized = String(raw || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -469,11 +479,19 @@ function createTranslator({
     });
     if (!res.ok) throw new Error(`MyMemory HTTP ${res.status}`);
     const data = await res.json();
-    if (!data || Number(data.responseStatus) !== 200 || !data.responseData || typeof data.responseData.translatedText !== "string") {
+    if (!data || Number(data.responseStatus) !== 200 || !data.responseData || typeof data.responseData.translatedText !== "string" || !data.responseData.translatedText) {
       const detail = data && data.responseDetails ? data.responseDetails : `status ${data?.responseStatus ?? "unknown"}`;
       throw new Error(`MyMemory rejected request (${detail})`);
     }
     return data.responseData.translatedText;
+  }
+
+  function preserveChunkBoundaryWhitespace(sourceChunk, translatedChunk, hasNextChunk) {
+    if (!hasNextChunk) return translatedChunk;
+    const trailingMatch = sourceChunk.match(/(\s+)$/);
+    if (!trailingMatch) return translatedChunk;
+    if (/\s$/.test(translatedChunk)) return translatedChunk;
+    return translatedChunk + trailingMatch[1];
   }
 
   async function translate({ text, src, tgt, glossary = [] }) {
@@ -503,17 +521,19 @@ function createTranslator({
       const outputs = [];
       let detectedLang = null;
 
-      for (const chunk of chunks) {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        const hasNextChunk = i < chunks.length - 1;
         if (requestId !== latestRequestId || controller.signal.aborted) {
           return { aborted: true };
         }
         if (provider === "google") {
           const res = await translateChunkGoogle(chunk, src, tgt, controller.signal);
-          outputs.push(res.translated);
+          outputs.push(preserveChunkBoundaryWhitespace(chunk, res.translated, hasNextChunk));
           if (!detectedLang && res.detectedLang) detectedLang = res.detectedLang;
         } else {
           const translatedChunk = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
-          outputs.push(translatedChunk);
+          outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedChunk, hasNextChunk));
         }
       }
 
@@ -645,6 +665,15 @@ if (typeof document !== "undefined") {
     let activeSubtitleDoc = null;
     let activeSubtitleFileName = "";
     let activeTranslatedCues = null;
+    let activeSubtitleRunId = 0;
+
+    function normalizeSelectLangCode(code, selectEl, fallback = "auto") {
+      if (!code || !selectEl) return fallback;
+      const aliases = { zh: "zh-CN", iw: "he", in: "id", fil: "tl" };
+      const mapped = aliases[code] || code;
+      const hasExact = Array.from(selectEl.options).some((o) => o.value === mapped);
+      return hasExact ? mapped : fallback;
+    }
 
     function setBannerStatus(msg, level = "ok", badgeText = null) {
       if (statusMsgEl) statusMsgEl.textContent = msg;
@@ -694,18 +723,21 @@ if (typeof document !== "undefined") {
 
     async function translateSubtitlesDoc() {
       if (!activeSubtitleDoc || !sourceLangEl || !targetLangEl || !targetTextEl) return;
+      const runId = ++activeSubtitleRunId;
+      const docSnapshot = activeSubtitleDoc;
       const src = sourceLangEl.value;
       const tgt = targetLangEl.value;
       const glossary = loadGlossary();
       const startTime = performance.now();
 
-      setBannerStatus(`Translating ${activeSubtitleDoc.cues.length} subtitle cues (preserving timestamps)...`, "ok", "TRANSLATING");
+      setBannerStatus(`Translating ${docSnapshot.cues.length} subtitle cues (preserving timestamps)...`, "ok", "TRANSLATING");
       const translatedCues = [];
 
-      for (let i = 0; i < activeSubtitleDoc.cues.length; i++) {
-        const cue = activeSubtitleDoc.cues[i];
+      for (let i = 0; i < docSnapshot.cues.length; i++) {
+        if (runId !== activeSubtitleRunId) return;
+        const cue = docSnapshot.cues[i];
         const res = await translator.translate({ text: cue.text, src, tgt, glossary });
-        if (res.aborted) return;
+        if (res.aborted || runId !== activeSubtitleRunId) return;
         if (res.status === "unavailable") {
           targetTextEl.value = "";
           activeTranslatedCues = null;
@@ -715,8 +747,9 @@ if (typeof document !== "undefined") {
         translatedCues.push(res.text);
       }
 
+      if (runId !== activeSubtitleRunId) return;
       activeTranslatedCues = translatedCues;
-      targetTextEl.value = exportSubtitles(activeSubtitleDoc, translatedCues);
+      targetTextEl.value = exportSubtitles(docSnapshot, translatedCues);
       if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
       setBannerStatus(`Translated ${translatedCues.length} subtitle cues with timestamps intact.`, "ok", "SUBTITLES READY");
     }
@@ -826,11 +859,12 @@ if (typeof document !== "undefined") {
         li.className = "history-item";
         li.innerHTML = formatHistoryItemHtml(item);
         li.addEventListener("click", () => {
+          activeSubtitleRunId++;
           activeSubtitleDoc = null;
           activeTranslatedCues = null;
           if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
-          if (sourceLangEl) sourceLangEl.value = item.src;
-          if (targetLangEl) targetLangEl.value = item.tgt;
+          if (sourceLangEl) sourceLangEl.value = normalizeSelectLangCode(item.src, sourceLangEl, "auto");
+          if (targetLangEl) targetLangEl.value = normalizeSelectLangCode(item.tgt, targetLangEl, "es");
           if (sourceTextEl) sourceTextEl.value = item.source;
           if (targetTextEl) targetTextEl.value = item.target;
           updateCharCount();
@@ -842,6 +876,7 @@ if (typeof document !== "undefined") {
     if (sourceTextEl) {
       sourceTextEl.addEventListener("input", () => {
         if (activeSubtitleDoc) {
+          activeSubtitleRunId++;
           activeSubtitleDoc = null;
           activeTranslatedCues = null;
           if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
@@ -957,6 +992,7 @@ if (typeof document !== "undefined") {
 
     if (clearBtn) {
       clearBtn.addEventListener("click", () => {
+        activeSubtitleRunId++;
         activeSubtitleDoc = null;
         activeTranslatedCues = null;
         if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
@@ -1008,6 +1044,7 @@ if (typeof document !== "undefined") {
     async function handleMediaFile(file) {
       if (!file) return;
       clearMediaPreview();
+      activeSubtitleRunId++;
       activeSubtitleDoc = null;
       activeTranslatedCues = null;
       if (exportSubtitlesBtn) exportSubtitlesBtn.classList.add("hidden");
