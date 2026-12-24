@@ -126,8 +126,49 @@ const OFFLINE_PHRASEBOOK = {
 };
 
 const HISTORY_KEY = "babel_translate_history_v1";
+const GLOSSARY_KEY = "babel_translate_glossary_v1";
 const MAX_HISTORY = 25;
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function loadGlossary(storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!storage) return [];
+  try {
+    const parsed = JSON.parse(storage.getItem(GLOSSARY_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveGlossary(glossary, storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!storage) return;
+  try {
+    storage.setItem(GLOSSARY_KEY, JSON.stringify(glossary.slice(0, 100)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function applyGlossary(text, glossary = []) {
+  let result = String(text || "");
+  if (!result || !Array.isArray(glossary) || !glossary.length) return result;
+  const sorted = [...glossary]
+    .filter((entry) => entry && String(entry.source || "").trim())
+    .sort((a, b) => String(b.source).length - String(a.source).length);
+  for (const entry of sorted) {
+    const src = String(entry.source).trim();
+    const tgt = String(entry.target || "").trim() || src;
+    const isWord = /^[A-Za-z0-9_ ]+$/.test(src);
+    const pattern = isWord ? `\\b${escapeRegExp(src)}\\b` : escapeRegExp(src);
+    result = result.replace(new RegExp(pattern, "gi"), tgt);
+  }
+  return result;
+}
+
+if (typeof document !== "undefined") {
 document.addEventListener("DOMContentLoaded", () => {
   const sourceLangEl = document.getElementById("source-lang");
   const targetLangEl = document.getElementById("target-lang");
@@ -244,8 +285,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (requestId !== latestRequestId || controller.signal.aborted) return;
 
       if (Array.isArray(gData) && Array.isArray(gData[0])) {
-        const translated = gData[0].map((chunk) => (Array.isArray(chunk) && chunk[0] ? chunk[0] : "")).join("");
-        if (translated) {
+        const rawTranslated = gData[0].map((chunk) => (Array.isArray(chunk) && chunk[0] ? chunk[0] : "")).join("");
+        if (rawTranslated) {
+          const translated = applyGlossary(rawTranslated, loadGlossary());
           targetTextEl.value = translated;
           setStatus("Source: Google GTX (High confidence)");
           if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
@@ -264,7 +306,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (requestId !== latestRequestId || controller.signal.aborted) return;
 
         if (data && data.responseData && data.responseData.translatedText) {
-          const translated = data.responseData.translatedText;
+          const translated = applyGlossary(data.responseData.translatedText, loadGlossary());
           targetTextEl.value = translated;
           setStatus("Source: MyMemory (Standard confidence)");
           if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
@@ -274,7 +316,7 @@ document.addEventListener("DOMContentLoaded", () => {
         throw new Error("Invalid MyMemory response");
       } catch (fallbackErr) {
         if ((fallbackErr && fallbackErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) return;
-        const fallback = offlineFallback(text, src, tgt);
+        const fallback = applyGlossary(offlineFallback(text, src, tgt), loadGlossary());
         targetTextEl.value = fallback;
         setStatus("Source: Offline Fallback (Phrasebook / Low confidence)");
         if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
@@ -681,7 +723,59 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const glossaryListEl = document.getElementById("glossary-list");
+  const glossarySourceEl = document.getElementById("glossary-source-input");
+  const glossaryTargetEl = document.getElementById("glossary-target-input");
+  const addGlossaryBtn = document.getElementById("add-glossary-btn");
+
+  function renderGlossary() {
+    if (!glossaryListEl) return;
+    const glossary = loadGlossary();
+    if (!glossary.length) {
+      glossaryListEl.innerHTML = `<li class="history-empty">No glossary terms defined yet.</li>`;
+      return;
+    }
+    glossaryListEl.innerHTML = "";
+    glossary.forEach((entry, idx) => {
+      const li = document.createElement("li");
+      li.className = "history-item";
+      const targetLabel = entry.target && entry.target !== entry.source ? entry.target : `${entry.source} (protected)`;
+      li.innerHTML = `<span><strong>${entry.source}</strong> → ${targetLabel}</span>`;
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn-ghost btn-sm";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => {
+        const next = loadGlossary().filter((_, i) => i !== idx);
+        saveGlossary(next);
+        renderGlossary();
+      });
+      li.appendChild(removeBtn);
+      glossaryListEl.appendChild(li);
+    });
+  }
+
+  if (addGlossaryBtn) {
+    addGlossaryBtn.addEventListener("click", () => {
+      const source = String(glossarySourceEl ? glossarySourceEl.value : "").trim();
+      const target = String(glossaryTargetEl ? glossaryTargetEl.value : "").trim() || source;
+      if (!source) return;
+      const glossary = loadGlossary().filter((item) => item.source.toLowerCase() !== source.toLowerCase());
+      glossary.unshift({ source, target });
+      saveGlossary(glossary);
+      if (glossarySourceEl) glossarySourceEl.value = "";
+      if (glossaryTargetEl) glossaryTargetEl.value = "";
+      renderGlossary();
+    });
+  }
+
   populateLanguages();
   updateCharCount();
   renderHistory();
+  renderGlossary();
 });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { applyGlossary, loadGlossary, saveGlossary };
+}
