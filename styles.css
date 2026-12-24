@@ -217,6 +217,19 @@ button {
   grid-template-columns: 1fr auto 1fr;
   gap: 16px;
   align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.translator-panel,
+.panel-header,
+.panel-footer,
+.pane,
+.pane-header,
+.pane-footer,
+select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .pane {

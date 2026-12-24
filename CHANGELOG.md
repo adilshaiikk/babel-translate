@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-24
+
+### Fixed
+- Replaced MyMemory as primary translation endpoint with Google Translate (`translate.googleapis.com/translate_a/single?client=gtx`) for accurate translations, falling back to MyMemory API and then offline phrasebook.
+- Fixed mobile horizontal overflow in `styles.css` by enforcing `min-width: 0; max-width: 100%` on `.translator-grid`, `.translator-panel`, `.panel-header`, `.panel-footer`, `.pane`, `.pane-header`, `.pane-footer`, and `select`.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

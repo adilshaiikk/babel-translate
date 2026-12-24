@@ -225,25 +225,44 @@ document.addEventListener("DOMContentLoaded", () => {
     setStatus("Translating...");
     const startTime = performance.now();
     try {
-      const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(src)}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(text)}`;
+      const gRes = await fetch(googleUrl);
+      if (!gRes.ok) throw new Error(`HTTP ${gRes.status}`);
+      const gData = await gRes.json();
 
-      if (data && data.responseData && data.responseData.translatedText) {
-        const translated = data.responseData.translatedText;
-        targetTextEl.value = translated;
-        setStatus("Translated via MyMemory");
-        if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
-        saveHistory({ src, tgt, source: text, target: translated, ts: Date.now() });
-      } else {
-        throw new Error("Invalid API response");
+      if (Array.isArray(gData) && Array.isArray(gData[0])) {
+        const translated = gData[0].map((chunk) => (Array.isArray(chunk) && chunk[0] ? chunk[0] : "")).join("");
+        if (translated) {
+          targetTextEl.value = translated;
+          setStatus("Translated via Google Translate");
+          if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+          saveHistory({ src, tgt, source: text, target: translated, ts: Date.now() });
+          return;
+        }
       }
-    } catch (err) {
-      const fallback = offlineFallback(text, src, tgt);
-      targetTextEl.value = fallback;
-      setStatus("Offline fallback used (network unavailable)");
-      if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+      throw new Error("Invalid Google Translate response");
+    } catch {
+      try {
+        const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        if (data && data.responseData && data.responseData.translatedText) {
+          const translated = data.responseData.translatedText;
+          targetTextEl.value = translated;
+          setStatus("Translated via MyMemory");
+          if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+          saveHistory({ src, tgt, source: text, target: translated, ts: Date.now() });
+          return;
+        }
+        throw new Error("Invalid MyMemory response");
+      } catch {
+        const fallback = offlineFallback(text, src, tgt);
+        targetTextEl.value = fallback;
+        setStatus("Offline fallback used (network unavailable)");
+        if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
+      }
     }
   }
 
