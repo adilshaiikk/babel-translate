@@ -18,3 +18,12 @@ test("app.js has clear source confidence statuses and JSON history export", () =
   assert.match(js, /Source: Offline Fallback \(Phrasebook \/ Low confidence\)/);
   assert.match(js, /babel-translate-history\.json/);
 });
+
+test("app.js uses AbortController and latestRequestId guard to prevent stale responses", () => {
+  const js = fs.readFileSync(path.join(root, "app.js"), "utf8");
+  assert.match(js, /new AbortController\(\)/);
+  assert.match(js, /activeController\.abort\(\)/);
+  assert.match(js, /signal:\s*controller\.signal/);
+  assert.match(js, /requestId\s*!==\s*latestRequestId/);
+  assert.match(js, /err\.name\s*===\s*"AbortError"/);
+});

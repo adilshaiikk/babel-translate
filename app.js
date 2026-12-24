@@ -203,8 +203,17 @@ document.addEventListener("DOMContentLoaded", () => {
     return `[Offline] ${text}`;
   }
 
+  let activeController = null;
+  let latestRequestId = 0;
+
   async function translateText() {
     if (!sourceTextEl || !targetTextEl || !sourceLangEl || !targetLangEl) return;
+    const requestId = ++latestRequestId;
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+
     const text = sourceTextEl.value.trim();
     if (!text) {
       targetTextEl.value = "";
@@ -223,13 +232,16 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    const controller = new AbortController();
+    activeController = controller;
     setStatus("Translating...");
     const startTime = performance.now();
     try {
       const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(src)}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(text)}`;
-      const gRes = await fetch(googleUrl);
+      const gRes = await fetch(googleUrl, { signal: controller.signal });
       if (!gRes.ok) throw new Error(`HTTP ${gRes.status}`);
       const gData = await gRes.json();
+      if (requestId !== latestRequestId || controller.signal.aborted) return;
 
       if (Array.isArray(gData) && Array.isArray(gData[0])) {
         const translated = gData[0].map((chunk) => (Array.isArray(chunk) && chunk[0] ? chunk[0] : "")).join("");
@@ -242,12 +254,14 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
       throw new Error("Invalid Google Translate response");
-    } catch {
+    } catch (err) {
+      if ((err && err.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) return;
       try {
         const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
-        const res = await fetch(url);
+        const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (requestId !== latestRequestId || controller.signal.aborted) return;
 
         if (data && data.responseData && data.responseData.translatedText) {
           const translated = data.responseData.translatedText;
@@ -258,7 +272,8 @@ document.addEventListener("DOMContentLoaded", () => {
           return;
         }
         throw new Error("Invalid MyMemory response");
-      } catch {
+      } catch (fallbackErr) {
+        if ((fallbackErr && fallbackErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) return;
         const fallback = offlineFallback(text, src, tgt);
         targetTextEl.value = fallback;
         setStatus("Source: Offline Fallback (Phrasebook / Low confidence)");
