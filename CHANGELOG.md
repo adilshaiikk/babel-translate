@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-24
+
+### Added
+- Responsive mobile breakpoints (`@media (max-width: 768px)`) in `styles.css` for `.app-shell`, `.topbar`, `.panel`, `.panel-header`, `.text-input`, `.panel-footer`, and `.history-item`.
+- `@media (prefers-reduced-motion: reduce)` support in `styles.css` to disable animations, transitions, and swap rotation for users who prefer reduced motion.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added
