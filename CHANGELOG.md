@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.1] - 2026-12-25
+
+### Added
+- Added a conservative translation quality guard (`validateTranslationQuality`) returning `ACCEPT`, `WARN`, or `REJECT` verdicts without false-rejecting valid short translations, CJK/non-Latin scripts, emoji, numbers, or brand/technical terms.
+- Added provider and translation status UI badges (`#provider-badge`, `#translation-status`) alongside `#status-banner` updates for `READY`, `TRANSLATING`, `DONE`, `WARNING`, `PARTIAL`, and `REJECTED` / `ERROR` states.
+
+### Changed / Fixed
+- Surfaced explicit warnings when falling back to MyMemory (`"Fallback provider MyMemory was used; verify output carefully."`) and on suspicious outputs (unchanged prose, ASCII-only output for non-Latin targets, or MyMemory placeholder/error text).
+- Hardened quality-guard handling for brand/technical tokens, partial chunked/subtitle translations (`PARTIAL` status and per-cue warnings), and malformed subtitle parse errors.
+- Preserved `#source-text` and `#target-text` when a primary provider `REJECT`s and fallback is unavailable, across normal, long-text, and subtitle translations.
+- Expanded `tests/smoke.test.mjs` with quality-guard unit tests and DOM wiring tests covering provider badges, status banner states, partial subtitles, and target preservation.
+
 ## [1.3.0] - 2026-12-24
 
 ### Fixed (P0)

@@ -1,6 +1,6 @@
 {
   "name": "babel-translate",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Client-side translation web app supporting 100+ world languages, placeholder glossary preservation, chunked long-document translation, timestamp-preserving SRT/VTT subtitles, and Web Speech API.",
   "main": "app.js",
   "scripts": {
