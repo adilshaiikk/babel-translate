@@ -1097,6 +1097,9 @@ if (typeof document !== "undefined") {
         if (res.quality && res.quality.outcome === "WARN") {
           res.quality.reasons.forEach((r) => cueWarnings.add(r));
         }
+        if (Array.isArray(res.glossaryWarnings) && res.glossaryWarnings.length > 0) {
+          cueWarnings.add(`Glossary warning: ${res.glossaryWarnings.length} protected term placeholder(s) lost or corrupted (${res.glossaryWarnings.join(", ")})`);
+        }
         translatedCues.push(res.text);
       }
 

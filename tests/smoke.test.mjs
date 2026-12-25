@@ -1535,3 +1535,92 @@ test('Regression: styles.css, index.html, and README.md pass accessibility, mobi
   assert.ok(!readme.includes('NEURAL MATRIX'));
   assert.match(readme, /Google Translate GTX.*MyMemory.*Offline Phrasebook/s);
 });
+
+test('Regression: translateSubtitlesDoc() surfaces glossaryWarnings with WARN state and message', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: () => {},
+      dispatch: async (ev, payload = {}) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: elements.get(id), ...payload });
+        }
+      }
+    };
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'media-upload-btn', 'media-upload', 'export-subtitles-btn', 'char-count',
+    'status-banner', 'status-msg', 'provider-badge', 'translation-status', 'latency-badge'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const glossaryJson = JSON.stringify([{ source: 'AcmeCloud', target: 'AcmeCloud' }]);
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: {
+      getItem: (k) => (k === 'babel_translate_glossary_v1' ? glossaryJson : null),
+      setItem: () => {},
+      removeItem: () => {}
+    },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['Hola sin termino', 'Hello AcmeCloud']], null, 'en']
+    })
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+
+  const srtContent = '1\n00:00:01,000 --> 00:00:02,000\nHello AcmeCloud\n';
+  await elements.get('media-upload').dispatch('change', {
+    target: {
+      files: [{ name: 'sample.srt', type: 'text/plain', text: async () => srtContent }]
+    }
+  });
+
+  assert.equal(elements.get('translation-status').textContent, 'WARN · SUBTITLES');
+  assert.ok(elements.get('status-banner').classList.contains('status-warn'));
+  assert.match(elements.get('status-msg').textContent, /Glossary warning:.*__BABEL_TERM_0__/);
+});
