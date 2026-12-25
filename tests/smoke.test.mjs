@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -463,4 +464,690 @@ test('loadGlossary recovers from [null] and index.html includes CSP meta', () =>
 
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   assert.match(html, /<meta http-equiv="Content-Security-Policy"/i);
+  assert.match(html, /id="provider-badge"/);
+});
+
+test('validateTranslationQuality accepts valid Hindi, Telugu, Japanese, Arabic, Russian, brand names, tech terms, numbers, and short translations', () => {
+  // Hindi, Telugu, Japanese, Arabic, Russian
+  assert.equal(app.validateTranslationQuality('Hello world', 'नमस्ते दुनिया', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'నమస్కారం ప్రపంచం', 'en', 'te', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'こんにちは世界', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'مرحبا بالعالم', 'en', 'ar', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'Привет мир', 'en', 'ru', 'Google GTX').outcome, 'ACCEPT');
+
+  // Valid English brand names & URLs preserved
+  assert.equal(
+    app.validateTranslationQuality('Download Google Chrome at https://google.com', 'https://google.com पर Google Chrome डाउनलोड करें', 'en', 'hi', 'Google GTX').outcome,
+    'ACCEPT'
+  );
+  assert.equal(app.validateTranslationQuality('Apple', 'Apple', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+
+  // Technical terminology preserved
+  assert.equal(
+    app.validateTranslationQuality('Configure JSON API v2.1', 'JSON API v2.1 को कॉन्फ़िगर करें', 'en', 'hi', 'Google GTX').outcome,
+    'ACCEPT'
+  );
+  assert.equal(app.validateTranslationQuality('HTTP 404', 'HTTP 404', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+
+  // Numeric strings
+  assert.equal(app.validateTranslationQuality('12345 67.89 100%', '12345 67.89 100%', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+
+  // Legitimate short translations
+  assert.equal(app.validateTranslationQuality('OK', 'OK', 'en', 'ru', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Yes', 'はい', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Good morning', 'Good morning', 'en', 'en', 'None').outcome, 'ACCEPT');
+});
+
+test('validateTranslationQuality warns on unchanged prose, non-Latin ASCII-only prose, and MyMemory Test123 incident without auto-rejecting', () => {
+  // Unchanged multi-word prose
+  const unchanged = app.validateTranslationQuality('Good morning everyone', 'Good morning everyone', 'en', 'es', 'Google GTX');
+  assert.equal(unchanged.outcome, 'WARN');
+  assert.ok(unchanged.reasons.some((r) => /identical/i.test(r)));
+
+  // Non-Latin targets receiving ASCII-only prose -> WARN (never REJECT)
+  for (const tgt of ['hi', 'te', 'ja', 'ar', 'ru']) {
+    const res = app.validateTranslationQuality('Good morning everyone', 'good morning everyone', 'en', tgt, 'Google GTX');
+    assert.equal(res.outcome, 'WARN', `Expected WARN for ${tgt} ASCII-only prose`);
+    assert.ok(res.reasons.some((r) => /non-Latin/i.test(r)));
+  }
+
+  // MyMemory Test123 incident -> WARN with visible fallback warning, never REJECT
+  const test123 = app.validateTranslationQuality('Hello world', 'Test123', 'en', 'hi', 'MyMemory');
+  assert.equal(test123.outcome, 'WARN');
+  assert.ok(test123.reasons.some((r) => /MyMemory/i.test(r)));
+});
+
+test('validateTranslationQuality rejects empty, whitespace, and malformed responses, and translator wires quality guard', async () => {
+  assert.equal(app.validateTranslationQuality('Hello', '', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', '   \n\t ', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', null, 'en', 'es', 'Google GTX').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', 'MYMEMORY WARNING: QUOTA EXCEEDED', 'en', 'es', 'MyMemory').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', '<!DOCTYPE html><html><body>502</body></html>', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+
+  // Translator returns WARN quality metadata on MyMemory Test123 fallback
+  const mmTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ responseStatus: 200, responseData: { translatedText: 'Test123' } })
+      };
+    }
+  });
+  const mmRes = await mmTranslator.translate({ text: 'Hello world', src: 'en', tgt: 'hi' });
+  assert.equal(mmRes.status, 'ok');
+  assert.equal(mmRes.engine, 'MyMemory');
+  assert.equal(mmRes.quality.outcome, 'WARN');
+
+  // Translator rejects malformed MyMemory HTML response instead of returning it as ok
+  const badMmTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ responseStatus: 200, responseData: { translatedText: '<!DOCTYPE html><html>Error</html>' } })
+      };
+    }
+  });
+  const badRes = await badMmTranslator.translate({ text: 'Hello world', src: 'en', tgt: 'hi' });
+  assert.equal(badRes.status, 'rejected');
+  assert.equal(badRes.text, '');
+  assert.equal(badRes.quality.outcome, 'REJECT');
+
+  // [object Object] is rejected
+  assert.equal(app.validateTranslationQuality('Hello', '[object Object]', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+
+  // Auto-detect resolving to target language should ACCEPT without false-positive identical-text WARN
+  const autoSameTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['Good morning everyone', 'Good morning everyone', null, null]], null, 'en']
+    })
+  });
+  const autoSameRes = await autoSameTranslator.translate({ text: 'Good morning everyone', src: 'auto', tgt: 'en' });
+  assert.equal(autoSameRes.status, 'ok');
+  assert.equal(autoSameRes.quality.outcome, 'ACCEPT');
+
+  // Auto-detect with Google GTX returning a REJECT payload returns rejected (preserving target text in UI)
+  const autoRejectTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['   ', 'Hello', null, null]], null, 'en']
+    })
+  });
+  const autoRejectRes = await autoRejectTranslator.translate({ text: 'Hello', src: 'auto', tgt: 'es' });
+  assert.equal(autoRejectRes.status, 'rejected');
+  assert.equal(autoRejectRes.quality.outcome, 'REJECT');
+});
+
+test('DOM wiring updates #provider-badge, #translation-status, #status-banner, preserves #target-text on REJECT, and resets on clear', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) el.options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let fetchScenario = 'google-ok';
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({
+      children: [],
+      appendChild(n) { this.children.push(n); }
+    }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  // Patch populateLanguages appendChild on frag
+  elements.get('source-lang').appendChild = (frag) => {
+    elements.get('source-lang').options.push(...(frag.children || []));
+  };
+  elements.get('target-lang').appendChild = (frag) => {
+    elements.get('target-lang').options.push(...(frag.children || []));
+  };
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url) => {
+      if (fetchScenario === 'google-ok') {
+        return { ok: true, status: 200, json: async () => [[['Hola mundo', 'Hello world']], null, 'en'] };
+      }
+      if (fetchScenario === 'mymemory-test123') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'Test123' } }) };
+      }
+      if (fetchScenario === 'reject-html') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: '<!DOCTYPE html><html>Bad</html>' } }) };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  const code = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  vm.runInNewContext(code, sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) {
+    fn();
+  }
+
+  const srcEl = elements.get('source-text');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+
+  // 1. ACCEPT via Google GTX
+  fetchScenario = 'google-ok';
+  srcEl.value = 'Hello world';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Hola mundo');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(statusBadge.textContent, 'GOOGLE GTX');
+  assert.ok(banner.classList.contains('status-ok'));
+
+  // 2. WARN via MyMemory Test123 on non-Latin target
+  elements.get('target-lang').value = 'hi';
+  fetchScenario = 'mymemory-test123';
+  srcEl.value = 'Hello again';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Test123');
+  assert.equal(providerBadge.textContent, 'PROVIDER: MYMEMORY');
+  assert.equal(statusBadge.textContent, 'WARN · MYMEMORY');
+  assert.ok(banner.classList.contains('status-warn'));
+
+  // 3. REJECT preserves prior #target-text value ('Test123')
+  fetchScenario = 'reject-html';
+  srcEl.value = 'Another sentence';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Test123');
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+
+  // 4. Clear button resets #provider-badge and #target-text
+  await elements.get('clear-btn').dispatch('click');
+  assert.equal(tgtEl.value, '');
+  assert.equal(providerBadge.textContent, 'PROVIDER: —');
+  assert.equal(statusBadge.textContent, 'READY');
+});
+
+test('DOM wiring for translateSubtitlesDoc surfaces provider warnings and preserves #target-text on cue REJECT', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      files: [],
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) el.options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'media-upload', 'media-upload-btn', 'export-subtitles-btn'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let fetchScenario = 'sub-warn';
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({
+      children: [],
+      appendChild(n) { this.children.push(n); }
+    }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => {
+    elements.get('source-lang').options.push(...(frag.children || []));
+  };
+  elements.get('target-lang').appendChild = (frag) => {
+    elements.get('target-lang').options.push(...(frag.children || []));
+  };
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url) => {
+      if (fetchScenario === 'sub-warn') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'Test123' } }) };
+      }
+      if (fetchScenario === 'sub-reject') {
+        if (url.includes('translate.googleapis.com')) {
+          return { ok: true, status: 200, json: async () => [[['<!DOCTYPE html><html>Bad</html>', 'Hello']], null, 'en'] };
+        }
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'MYMEMORY WARNING: QUOTA EXCEEDED' } }) };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  const code = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  vm.runInNewContext(code, sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) {
+    fn();
+  }
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'hi';
+
+  const srtContent = '1\n00:00:01,000 --> 00:00:02,000\nHello world\n';
+  const uploadEl = elements.get('media-upload');
+  uploadEl.files = [{
+    name: 'sample.srt',
+    type: 'text/plain',
+    text: async () => srtContent
+  }];
+
+  fetchScenario = 'sub-warn';
+  await uploadEl.dispatch('change');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+
+  assert.match(tgtEl.value, /Test123/);
+  assert.equal(providerBadge.textContent, 'PROVIDER: MYMEMORY');
+  assert.equal(statusBadge.textContent, 'WARN · SUBTITLES');
+  assert.ok(banner.classList.contains('status-warn'));
+
+  // Subsequent REJECT on subtitle re-translation preserves previous #target-text
+  const prevTarget = tgtEl.value;
+  elements.get('target-lang').value = 'es';
+  fetchScenario = 'sub-reject';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, prevTarget);
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+});
+
+test('validateTranslationQuality accepts CJK, emoji, short translations, brand names, and numbers without false rejection', () => {
+  assert.equal(app.validateTranslationQuality('Hello', '你好', 'en', 'zh-CN', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Good morning', 'おはようございます', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Launch!', '🚀🎉', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('🎉', '🎉', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('iPhone', 'iPhone', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('iPhone 15 Pro', 'iPhone 15 Pro', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('API v2', 'API v2', 'en', 'es', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('$99.99', '$99.99', 'en', 'ar', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('No', 'いいえ', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+});
+
+test('Primary REJECT with unavailable fallback preserves #source-text and #target-text across normal, long-text, and VTT subtitles', async () => {
+  // 1. Unit level: Google GTX returns REJECT, MyMemory returns HTTP 500 -> status must be 'rejected', not 'unavailable'
+  const rejectFallbackDown = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) {
+        return { ok: true, status: 200, json: async () => [[['<!DOCTYPE html><html>502</html>', 'Hello']], null, 'en'] };
+      }
+      return { ok: false, status: 500 };
+    }
+  });
+  const unitRes = await rejectFallbackDown.translate({ text: 'Hello world', src: 'en', tgt: 'es' });
+  assert.equal(unitRes.status, 'rejected');
+  assert.equal(unitRes.engine, 'Google GTX');
+  assert.equal(unitRes.quality.outcome, 'REJECT');
+
+  // 2. DOM wiring: normal text, long-text (>5000 chars), and VTT subtitles
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      files: [],
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) elements.get(id).options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: elements.get(id) });
+        }
+      }
+    };
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'media-upload', 'media-upload-btn', 'export-subtitles-btn'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let mode = 'ok';
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url) => {
+      if (mode === 'ok') {
+        const q = new URL(url).searchParams.get('q');
+        return { ok: true, status: 200, json: async () => [[[ `Trad:${q}`, q ]], null, 'en'] };
+      }
+      if (mode === 'long-mymemory-warn') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        const q = new URL(url).searchParams.get('q');
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: `MM:${q}` } }) };
+      }
+      if (mode === 'primary-reject-fallback-down') {
+        if (url.includes('translate.googleapis.com')) {
+          return { ok: true, status: 200, json: async () => [[['[object Object]', 'x']], null, 'en'] };
+        }
+        return { ok: false, status: 503 };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  const srcEl = elements.get('source-text');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+  const statusMsg = elements.get('status-msg');
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+
+  // Seed valid translation
+  mode = 'ok';
+  srcEl.value = 'Valid sentence';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Trad:Valid sentence');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+
+  // Primary REJECT + fallback 503 on normal text -> preserves both #source-text and #target-text
+  mode = 'primary-reject-fallback-down';
+  srcEl.value = 'Should stay in source';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(srcEl.value, 'Should stay in source');
+  assert.equal(tgtEl.value, 'Trad:Valid sentence');
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.ok(banner.classList.contains('status-error'));
+
+  // Long-text (>5000 chars) via MyMemory fallback -> WARN with visible MyMemory warning
+  mode = 'long-mymemory-warn';
+  const longText = Array.from({ length: 140 }, (_, i) => `Sentence ${i + 1} for long document testing.`).join(' ');
+  assert.ok(longText.length > app.LONG_DOC_WARNING_CHARS);
+  srcEl.value = longText;
+  await elements.get('target-lang').dispatch('change');
+  assert.match(tgtEl.value, /^MM:/);
+  assert.equal(providerBadge.textContent, 'PROVIDER: MYMEMORY');
+  assert.equal(statusBadge.textContent, 'WARN · MYMEMORY');
+  assert.ok(banner.classList.contains('status-warn'));
+  assert.match(statusMsg.textContent, /MyMemory/);
+
+  // Long-text (>5000 chars) primary REJECT + fallback down -> preserves #source-text and #target-text
+  const prevLongTarget = tgtEl.value;
+  mode = 'primary-reject-fallback-down';
+  elements.get('target-lang').value = 'de';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(srcEl.value, longText);
+  assert.equal(tgtEl.value, prevLongTarget);
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+
+  // VTT subtitles ACCEPT + subsequent REJECT with fallback down
+  const vttContent = 'WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello VTT\n';
+  const uploadEl = elements.get('media-upload');
+  uploadEl.files = [{ name: 'track.vtt', type: 'text/vtt', text: async () => vttContent }];
+  mode = 'ok';
+  await uploadEl.dispatch('change');
+  assert.match(tgtEl.value, /^WEBVTT\n\n00:00:01\.000 --> 00:00:02\.500\nTrad:Hello VTT\n$/);
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(statusBadge.textContent, 'SUBTITLES READY');
+
+  const prevVttTarget = tgtEl.value;
+  mode = 'primary-reject-fallback-down';
+  elements.get('target-lang').value = 'fr';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, prevVttTarget);
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+});
+
+test('DOM wiring surfaces PARTIAL status for chunked failures, warns on partial subtitle cues, and catches malformed subtitle files', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      files: [],
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) elements.get(id).options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: elements.get(id) });
+        }
+      }
+    };
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'media-upload', 'media-upload-btn', 'export-subtitles-btn'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let chunkCall = 0;
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async () => {
+      chunkCall++;
+      if (chunkCall === 1) {
+        return { ok: true, status: 200, json: async () => [[['Part1 ', 'Part1 ']], null, 'en'] };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  const srcEl = elements.get('source-text');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+  const statusMsg = elements.get('status-msg');
+
+  // 1. translateText() partial chunked result under auto-detect
+  elements.get('source-lang').value = 'auto';
+  elements.get('target-lang').value = 'es';
+  srcEl.value = 'A'.repeat(1900) + ' ' + 'B'.repeat(100);
+  await elements.get('target-lang').dispatch('change');
+  assert.match(tgtEl.value, /Part1/);
+  assert.equal(statusBadge.textContent, 'PARTIAL');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX (PARTIAL)');
+  assert.ok(banner.classList.contains('status-warn'));
+
+  // 2. translateSubtitlesDoc() surfaces WARN · SUBTITLES when a long cue returns partial
+  chunkCall = 0;
+  const uploadEl = elements.get('media-upload');
+  const longCue = 'C'.repeat(1900) + ' ' + 'D'.repeat(100);
+  uploadEl.files = [{
+    name: 'long.srt',
+    type: 'text/plain',
+    text: async () => `1\n00:00:01,000 --> 00:00:05,000\n${longCue}\n`
+  }];
+  await uploadEl.dispatch('change');
+  assert.equal(statusBadge.textContent, 'WARN · SUBTITLES');
+  assert.ok(banner.classList.contains('status-warn'));
+  assert.match(statusMsg.textContent, /Warning:/);
+
+  // 3. handleMediaFile() catches 0-cue subtitle parse error and updates #status-banner
+  uploadEl.files = [{
+    name: 'broken.srt',
+    type: 'text/plain',
+    text: async () => 'NOT A SUBTITLE FILE'
+  }];
+  await uploadEl.dispatch('change');
+  assert.equal(statusBadge.textContent, 'INVALID SUBTITLES');
+  assert.ok(banner.classList.contains('status-error'));
+  assert.match(statusMsg.textContent, /No valid subtitle cues/);
 });

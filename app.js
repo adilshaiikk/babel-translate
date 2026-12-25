@@ -571,6 +571,108 @@ async function fetchWithTimeoutAndRetry(url, {
   throw lastError || new Error("Request failed");
 }
 
+const NON_LATIN_TARGET_LANGS = new Set([
+  "am", "ar", "be", "bg", "bn", "el", "fa", "gu", "he", "hi", "hy",
+  "ja", "ka", "kk", "km", "kn", "ko", "ky", "lo", "mk", "ml", "mn",
+  "mr", "my", "ne", "or", "pa", "ps", "ru", "sd", "si", "sr", "ta",
+  "te", "tg", "th", "tt", "ug", "uk", "ur", "yi", "zh"
+]);
+
+function stripUrlsAndEmails(text) {
+  return String(text || "")
+    .replace(/https?:\/\/\S+|www\.\S+/gi, " ")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, " ");
+}
+
+function countNonNumericNonUrlWords(text) {
+  const cleaned = stripUrlsAndEmails(text);
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  let count = 0;
+  for (const tok of tokens) {
+    const core = tok.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    if (core && /\p{L}/u.test(core)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function isPurelyBrandNumberUrlOrTechTokens(text) {
+  const cleaned = stripUrlsAndEmails(text).trim();
+  if (!cleaned) return true;
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  for (const rawTok of tokens) {
+    const core = rawTok.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    if (!core) continue;
+    if (!/[A-Za-z]/.test(core)) continue;
+    if (/^[A-Z0-9][A-Z0-9._+-]{0,11}$/.test(core)) continue;
+    if (/^[A-Za-z][A-Za-z0-9._+-]*[A-Z0-9][A-Za-z0-9._+-]*$/.test(core)) continue;
+    if (tokens.length <= 3 && /^[A-Z][a-zA-Z0-9._-]{1,}$/.test(core)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Conservative heuristic translation quality guard.
+ * Note: Character/script heuristics cannot reliably determine semantic accuracy.
+ */
+function validateTranslationQuality(source, translated, sourceLang, targetLang, provider) {
+  const reasons = [];
+  const srcText = String(source ?? "").trim();
+
+  if (typeof translated !== "string" || !translated.trim()) {
+    return {
+      outcome: "REJECT",
+      reasons: ["Translation response is empty or whitespace-only."]
+    };
+  }
+
+  const tgtText = translated.trim();
+
+  if (
+    /^[\uFFFD\u0000-\u001F\u007F]+$/u.test(tgtText) ||
+    /^MYMEMORY WARNING:/i.test(tgtText) ||
+    /^QUERY LENGTH LIMIT EXCEEDED/i.test(tgtText) ||
+    (/^\[object\s+[^\]]+\]$/i.test(tgtText) && !/^\[object\s+[^\]]+\]$/i.test(srcText)) ||
+    (/^(?:\[object\s+[^\]]+\]\s*)+$/i.test(tgtText) && !/^(?:\[object\s+[^\]]+\]\s*)+$/i.test(srcText)) ||
+    (/^<!doctype\s+html\b|^<html[\s>]/i.test(tgtText) && !/^<!doctype\s+html\b|^<html[\s>]/i.test(srcText))
+  ) {
+    return {
+      outcome: "REJECT",
+      reasons: ["Translation response appears malformed or contains a provider error payload."]
+    };
+  }
+
+  const prov = String(provider || "").trim();
+  if (/mymemory/i.test(prov)) {
+    reasons.push("Fallback provider MyMemory was used; verify output carefully.");
+  }
+
+  const srcLang = String(sourceLang || "").trim().toLowerCase();
+  const tgtLang = String(targetLang || "").trim().toLowerCase();
+  const tgtBase = tgtLang.split(/[-_]/)[0];
+
+  if (srcLang && tgtLang && srcLang !== tgtLang && srcText && tgtText === srcText) {
+    if (countNonNumericNonUrlWords(srcText) >= 2 && !isPurelyBrandNumberUrlOrTechTokens(srcText)) {
+      reasons.push("Output is identical to source text despite differing source and target languages.");
+    }
+  }
+
+  if (NON_LATIN_TARGET_LANGS.has(tgtBase) && /^[\x00-\x7F]+$/.test(tgtText)) {
+    if (!isPurelyBrandNumberUrlOrTechTokens(tgtText)) {
+      reasons.push(`Target language (${targetLang}) typically uses non-Latin script, but output is ASCII-only.`);
+    }
+  }
+
+  return {
+    outcome: reasons.length > 0 ? "WARN" : "ACCEPT",
+    reasons
+  };
+}
+
 function createTranslator({
   fetchImpl = typeof fetch !== "undefined" ? fetch : null,
   timeoutMs = 8000,
@@ -676,16 +778,24 @@ function createTranslator({
           return { aborted: true };
         }
         try {
+          const providerLabel = provider === "google" ? "Google GTX" : "MyMemory";
+          let translatedPiece = "";
           if (provider === "google") {
             const res = await translateChunkGoogle(chunk, src, tgt, controller.signal);
-            outputs.push(preserveChunkBoundaryWhitespace(chunk, res.translated, hasNextChunk));
+            translatedPiece = res.translated;
             if (!detectedLang && res.detectedLang) detectedLang = res.detectedLang;
           } else {
-            const translatedChunk = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
-            outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedChunk, hasNextChunk));
+            translatedPiece = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
           }
+          const chunkQuality = validateTranslationQuality(chunk, translatedPiece, src, tgt, providerLabel);
+          if (chunkQuality.outcome === "REJECT") {
+            const rejectErr = new Error(chunkQuality.reasons.join(" "));
+            rejectErr.rejectedQuality = chunkQuality;
+            throw rejectErr;
+          }
+          outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedPiece, hasNextChunk));
         } catch (chunkErr) {
-          if (outputs.length > 0) {
+          if (outputs.length > 0 && !chunkErr.rejectedQuality) {
             chunkErr.partialText = restoreGlossaryWithReport(outputs.join(""), tokens).text;
             chunkErr.completedChunks = outputs.length;
             chunkErr.totalChunks = chunks.length;
@@ -708,14 +818,22 @@ function createTranslator({
       };
     };
 
+    let googleRejectedQuality = null;
     try {
       const gOut = await runProvider("google");
       if (gOut.aborted) return { status: "aborted", aborted: true };
+      const effectiveSrc = (src === "auto" && gOut.detectedLang) ? gOut.detectedLang : src;
+      const gQuality = validateTranslationQuality(trimmed, gOut.text, effectiveSrc, tgt, "Google GTX");
+      if (gQuality.outcome === "REJECT") {
+        googleRejectedQuality = gQuality;
+        throw new Error(gQuality.reasons.join(" "));
+      }
       return {
         status: "ok",
         text: gOut.text,
         glossaryWarnings: gOut.glossaryWarnings || [],
         engine: "Google GTX",
+        quality: gQuality,
         detectedLang: gOut.detectedLang,
         chunkCount: gOut.chunkCount,
         aborted: false
@@ -724,8 +842,21 @@ function createTranslator({
       if ((googleErr && googleErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) {
         return { status: "aborted", aborted: true };
       }
+      if (!googleRejectedQuality && googleErr && googleErr.rejectedQuality) {
+        googleRejectedQuality = googleErr.rejectedQuality;
+      }
 
       if (src === "auto") {
+        if (googleRejectedQuality) {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "Google GTX",
+            quality: googleRejectedQuality,
+            error: googleRejectedQuality.reasons.join(" "),
+            aborted: false
+          };
+        }
         return {
           status: googleErr.partialText ? "partial" : "unavailable",
           text: googleErr.partialText || "",
@@ -738,11 +869,23 @@ function createTranslator({
       try {
         const mOut = await runProvider("mymemory");
         if (mOut.aborted) return { status: "aborted", aborted: true };
+        const mQuality = validateTranslationQuality(trimmed, mOut.text, src, tgt, "MyMemory");
+        if (mQuality.outcome === "REJECT") {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "MyMemory",
+            quality: mQuality,
+            error: mQuality.reasons.join(" "),
+            aborted: false
+          };
+        }
         return {
           status: "ok",
           text: mOut.text,
           glossaryWarnings: mOut.glossaryWarnings || [],
           engine: "MyMemory",
+          quality: mQuality,
           detectedLang: null,
           chunkCount: mOut.chunkCount,
           aborted: false
@@ -751,12 +894,35 @@ function createTranslator({
         if ((mmErr && mmErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) {
           return { status: "aborted", aborted: true };
         }
+        if (mmErr && mmErr.rejectedQuality) {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "MyMemory",
+            quality: mmErr.rejectedQuality,
+            error: mmErr.rejectedQuality.reasons.join(" "),
+            aborted: false
+          };
+        }
         const phraseMatch = offlineFallback(trimmed, src, tgt);
         if (phraseMatch !== null) {
+          const phraseText = applyGlossary(phraseMatch, glossary);
+          const phraseQuality = validateTranslationQuality(trimmed, phraseText, src, tgt, "Offline Phrasebook");
           return {
             status: "phrasebook",
-            text: applyGlossary(phraseMatch, glossary),
+            text: phraseText,
             engine: "Offline Phrasebook",
+            quality: phraseQuality,
+            aborted: false
+          };
+        }
+        if (googleRejectedQuality) {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "Google GTX",
+            quality: googleRejectedQuality,
+            error: googleRejectedQuality.reasons.join(" "),
             aborted: false
           };
         }
@@ -797,6 +963,7 @@ if (typeof document !== "undefined") {
     const charCountEl = document.getElementById("char-count");
     const statusBannerEl = document.getElementById("status-banner");
     const statusMsgEl = document.getElementById("status-msg");
+    const providerBadgeEl = document.getElementById("provider-badge");
     const translationBadgeEl = document.getElementById("translation-status");
     const latencyBadgeEl = document.getElementById("latency-badge");
 
@@ -844,7 +1011,7 @@ if (typeof document !== "undefined") {
       return baseMatch ? baseMatch.value : fallback;
     }
 
-    function setBannerStatus(msg, level = "ok", badgeText = null) {
+    function setBannerStatus(msg, level = "ok", badgeText = null, providerText = null) {
       if (statusMsgEl) statusMsgEl.textContent = msg;
       if (statusBannerEl) {
         statusBannerEl.classList.remove("status-warn", "status-error", "status-ok");
@@ -852,6 +1019,9 @@ if (typeof document !== "undefined") {
       }
       if (translationBadgeEl && badgeText) {
         translationBadgeEl.textContent = badgeText;
+      }
+      if (providerBadgeEl && providerText !== null) {
+        providerBadgeEl.textContent = providerText;
       }
     }
 
@@ -899,19 +1069,33 @@ if (typeof document !== "undefined") {
       const glossary = loadGlossary();
       const startTime = performance.now();
 
-      setBannerStatus(`Translating ${docSnapshot.cues.length} subtitle cues (preserving timestamps)...`, "ok", "TRANSLATING");
+      setBannerStatus(`Translating ${docSnapshot.cues.length} subtitle cues (preserving timestamps)...`, "ok", "TRANSLATING", "PROVIDER: PENDING");
       const translatedCues = [];
+      const enginesUsed = new Set();
+      const cueWarnings = new Set();
 
       for (let i = 0; i < docSnapshot.cues.length; i++) {
         if (runId !== activeSubtitleRunId) return;
         const cue = docSnapshot.cues[i];
         const res = await translator.translate({ text: cue.text, src, tgt, glossary });
         if (res.aborted || runId !== activeSubtitleRunId) return;
+        if (res.status === "rejected" || (res.quality && res.quality.outcome === "REJECT")) {
+          const reason = res.error || (res.quality ? res.quality.reasons.join(" ") : "Rejected invalid output.");
+          setBannerStatus(`Subtitle cue ${i + 1} rejected (${res.engine || "unknown"}): ${reason}`, "error", "REJECTED", res.engine ? `PROVIDER: ${res.engine.toUpperCase()}` : "PROVIDER: —");
+          return;
+        }
         if (res.status === "unavailable") {
           targetTextEl.value = "";
           activeTranslatedCues = null;
-          setBannerStatus(res.error || "Subtitle translation unavailable.", "error", "UNAVAILABLE");
+          setBannerStatus(res.error || "Subtitle translation unavailable.", "error", "UNAVAILABLE", "PROVIDER: —");
           return;
+        }
+        if (res.engine) enginesUsed.add(res.engine);
+        if (res.status === "partial") {
+          cueWarnings.add(res.error || `Subtitle cue ${i + 1} was only partially translated.`);
+        }
+        if (res.quality && res.quality.outcome === "WARN") {
+          res.quality.reasons.forEach((r) => cueWarnings.add(r));
         }
         translatedCues.push(res.text);
       }
@@ -920,7 +1104,14 @@ if (typeof document !== "undefined") {
       activeTranslatedCues = translatedCues;
       targetTextEl.value = exportSubtitles(docSnapshot, translatedCues);
       if (latencyBadgeEl) latencyBadgeEl.textContent = `${Math.round(performance.now() - startTime)}ms`;
-      setBannerStatus(`Translated ${translatedCues.length} subtitle cues with timestamps intact.`, "ok", "SUBTITLES READY");
+      const providerSummary = enginesUsed.size > 0 ? Array.from(enginesUsed).join(" / ") : "Unknown";
+      const warnSuffix = cueWarnings.size > 0 ? ` — Warning: ${Array.from(cueWarnings).join(" ")}` : "";
+      setBannerStatus(
+        `Translated ${translatedCues.length} subtitle cues via ${providerSummary} with timestamps intact.${warnSuffix}`,
+        cueWarnings.size > 0 ? "warn" : "ok",
+        cueWarnings.size > 0 ? "WARN · SUBTITLES" : "SUBTITLES READY",
+        `PROVIDER: ${providerSummary.toUpperCase()}`
+      );
     }
 
     async function translateText() {
@@ -935,7 +1126,7 @@ if (typeof document !== "undefined") {
       if (!text) {
         targetTextEl.value = "";
         if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
-        setBannerStatus("Ready.", "ok", "READY");
+        setBannerStatus("Ready.", "ok", "READY", "PROVIDER: —");
         if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
         return;
       }
@@ -945,9 +1136,9 @@ if (typeof document !== "undefined") {
 
       if (text.length > LONG_DOC_WARNING_CHARS) {
         const chunks = chunkText(text, GOOGLE_CHUNK_SIZE);
-        setBannerStatus(`Long document (${text.length} chars > 5000): translating in ${chunks.length} batches...`, "warn", "CHUNKING");
+        setBannerStatus(`Long document (${text.length} chars > 5000): translating in ${chunks.length} batches...`, "warn", "CHUNKING", "PROVIDER: PENDING");
       } else {
-        setBannerStatus("Translating...", "ok", "TRANSLATING");
+        setBannerStatus("Translating...", "ok", "TRANSLATING", "PROVIDER: PENDING");
       }
 
       const startTime = performance.now();
@@ -959,19 +1150,53 @@ if (typeof document !== "undefined") {
 
       if (result.status === "identical") {
         targetTextEl.value = result.text;
-        setBannerStatus("Source and target languages are identical.", "warn", "IDENTICAL");
+        setBannerStatus("Source and target languages are identical.", "warn", "IDENTICAL", "PROVIDER: NONE");
+        return;
+      }
+
+      if (result.status === "rejected" || (result.quality && result.quality.outcome === "REJECT")) {
+        const reason = result.error || (result.quality ? result.quality.reasons.join(" ") : "Invalid translation response.");
+        setBannerStatus(
+          `Translation rejected (${result.engine || "unknown"}): ${reason}`,
+          "error",
+          "REJECTED",
+          result.engine ? `PROVIDER: ${result.engine.toUpperCase()}` : "PROVIDER: —"
+        );
         return;
       }
 
       if (result.status === "unavailable") {
         targetTextEl.value = "";
-        setBannerStatus(result.error || "Translation unavailable.", "error", "UNAVAILABLE");
+        setBannerStatus(result.error || "Translation unavailable.", "error", "UNAVAILABLE", "PROVIDER: —");
         return;
       }
 
       if (result.status === "phrasebook") {
         targetTextEl.value = result.text;
-        setBannerStatus("Source: Offline Phrasebook (limited vocabulary)", "warn", "PHRASEBOOK");
+        setBannerStatus("Provider: Offline Phrasebook (limited vocabulary)", "warn", "PHRASEBOOK", "PROVIDER: OFFLINE PHRASEBOOK");
+        return;
+      }
+
+      if (result.status === "partial") {
+        targetTextEl.value = result.text;
+        const partialEngine = result.engine || "Partial Translation";
+        setBannerStatus(
+          result.error || "Translation partially completed; some chunks failed.",
+          "warn",
+          "PARTIAL",
+          `PROVIDER: ${partialEngine.toUpperCase()}`
+        );
+        return;
+      }
+
+      const quality = result.quality || validateTranslationQuality(text, result.text, src, tgt, result.engine);
+      if (quality.outcome === "REJECT") {
+        setBannerStatus(
+          `Translation rejected (${result.engine || "unknown"}): ${quality.reasons.join(" ")}`,
+          "error",
+          "REJECTED",
+          result.engine ? `PROVIDER: ${result.engine.toUpperCase()}` : "PROVIDER: —"
+        );
         return;
       }
 
@@ -982,9 +1207,18 @@ if (typeof document !== "undefined") {
           : "SOURCE";
       }
 
+      const engineName = result.engine || "Unknown";
+      const isWarn = quality.outcome === "WARN" || text.length > LONG_DOC_WARNING_CHARS;
       const batchNote = result.chunkCount > 1 ? ` (${result.chunkCount} chunks)` : "";
       const longWarn = text.length > LONG_DOC_WARNING_CHARS ? " — >5000 char document chunked" : "";
-      setBannerStatus(`Source: ${result.engine}${batchNote}${longWarn}`, text.length > LONG_DOC_WARNING_CHARS ? "warn" : "ok", result.engine.toUpperCase());
+      const warnSuffix = quality.reasons.length > 0 ? ` — Warning: ${quality.reasons.join(" ")}` : "";
+      const badge = quality.outcome === "WARN" ? `WARN · ${engineName.toUpperCase()}` : engineName.toUpperCase();
+      setBannerStatus(
+        `Provider: ${engineName}${batchNote}${longWarn}${warnSuffix}`,
+        isWarn ? "warn" : "ok",
+        badge,
+        `PROVIDER: ${engineName.toUpperCase()}`
+      );
       saveHistory({ src: result.detectedLang || src, tgt, source: text, target: result.text, engine: result.engine, ts: Date.now() });
     }
 
@@ -1060,7 +1294,7 @@ if (typeof document !== "undefined") {
           translator.cancel();
           if (targetTextEl) targetTextEl.value = "";
           if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
-          setBannerStatus("Ready.", "ok", "READY");
+          setBannerStatus("Ready.", "ok", "READY", "PROVIDER: —");
           return;
         }
         debounceTimer = setTimeout(translateText, 450);
@@ -1070,7 +1304,7 @@ if (typeof document !== "undefined") {
     const onLangSelectChange = () => {
       clearTimeout(debounceTimer);
       translator.cancel();
-      translateText();
+      return translateText();
     };
     if (sourceLangEl) sourceLangEl.addEventListener("change", onLangSelectChange);
     if (targetLangEl) targetLangEl.addEventListener("change", onLangSelectChange);
@@ -1191,7 +1425,7 @@ if (typeof document !== "undefined") {
         if (targetTextEl) targetTextEl.value = "";
         if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
         updateCharCount();
-        setBannerStatus("Ready.", "ok", "READY");
+        setBannerStatus("Ready.", "ok", "READY", "PROVIDER: —");
         if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
       });
     }
@@ -1267,7 +1501,12 @@ if (typeof document !== "undefined") {
 
       if (ext === "srt" || ext === "vtt") {
         const raw = await file.text();
-        activeSubtitleDoc = parseSubtitles(raw, ext);
+        try {
+          activeSubtitleDoc = parseSubtitles(raw, ext);
+        } catch (err) {
+          setBannerStatus(err && err.message ? err.message : "Invalid subtitle file.", "error", "INVALID SUBTITLES");
+          return;
+        }
         activeSubtitleFileName = name;
         if (exportSubtitlesBtn) exportSubtitlesBtn.classList.remove("hidden");
         if (sourceTextEl) {
@@ -1297,7 +1536,7 @@ if (typeof document !== "undefined") {
       mediaUploadBtn.addEventListener("click", () => mediaUploadEl.click());
       mediaUploadEl.addEventListener("change", (e) => {
         const file = e.target.files && e.target.files[0];
-        if (file) handleMediaFile(file);
+        if (file) return handleMediaFile(file);
       });
     }
 
@@ -1537,6 +1776,7 @@ if (typeof module !== "undefined" && module.exports) {
     parseSubtitles,
     exportSubtitles,
     fetchWithTimeoutAndRetry,
+    validateTranslationQuality,
     createTranslator
   };
 }
