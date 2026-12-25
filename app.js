@@ -167,7 +167,9 @@ function loadGlossary(storage = typeof localStorage !== "undefined" ? localStora
   if (!storage) return [];
   try {
     const parsed = JSON.parse(storage.getItem(GLOSSARY_KEY) || "[]");
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((item) => item && typeof item === "object" && !Array.isArray(item) && typeof item.source === "string")
+      : [];
   } catch {
     return [];
   }
@@ -184,42 +186,71 @@ function saveGlossary(glossary, storage = typeof localStorage !== "undefined" ? 
 
 // Placeholder-based pre/post-translation glossary preservation
 function protectWithGlossary(text, glossary = []) {
-  let maskedText = String(text || "");
+  const input = String(text || "");
+  if (!input) return { maskedText: "", tokens: [] };
+
   const tokens = [];
-  if (!maskedText || !Array.isArray(glossary) || !glossary.length) {
-    return { maskedText, tokens };
+  const validEntries = Array.isArray(glossary)
+    ? glossary
+        .filter((entry) => entry && String(entry.source || "").trim())
+        .sort((a, b) => String(b.source).length - String(a.source).length)
+    : [];
+
+  if (!validEntries.length) {
+    return { maskedText: input, tokens };
   }
 
-  const sorted = [...glossary]
-    .filter((entry) => entry && String(entry.source || "").trim())
-    .sort((a, b) => String(b.source).length - String(a.source).length);
+  const termMap = new Map();
+  const patterns = ["__BABEL_TERM_\\d+__"];
 
-  for (const entry of sorted) {
+  for (const entry of validEntries) {
     const src = String(entry.source).trim();
     const tgt = String(entry.target || "").trim() || src;
-    const isWord = /^[A-Za-z0-9_ ]+$/.test(src);
-    const pattern = isWord ? `\\b${escapeRegExp(src)}\\b` : escapeRegExp(src);
-    const regex = new RegExp(pattern, "gi");
-
-    maskedText = maskedText.replace(regex, () => {
-      const idx = tokens.length;
-      const placeholder = `__BABEL_TERM_${idx}__`;
-      tokens.push({ index: idx, placeholder, target: tgt });
-      return placeholder;
-    });
+    const key = src.toLowerCase();
+    if (!termMap.has(key)) {
+      termMap.set(key, tgt);
+      const needsLeftBoundary = /^[\p{L}\p{N}_]/u.test(src);
+      const needsRightBoundary = /[\p{L}\p{N}_]$/u.test(src);
+      const escaped = escapeRegExp(src);
+      patterns.push(`${needsLeftBoundary ? "(?<![\\p{L}\\p{N}_])" : ""}${escaped}${needsRightBoundary ? "(?![\\p{L}\\p{N}_])" : ""}`);
+    }
   }
+
+  const combinedRegex = new RegExp(patterns.join("|"), "giu");
+  const maskedText = input.replace(combinedRegex, (match) => {
+    const idx = tokens.length;
+    const placeholder = `__BABEL_TERM_${idx}__`;
+    const isUserPlaceholder = /^__BABEL_TERM_\d+__$/i.test(match);
+    const target = isUserPlaceholder ? match : (termMap.get(match.toLowerCase()) || match);
+    tokens.push({ index: idx, placeholder, target, isUserPlaceholder });
+    return placeholder;
+  });
 
   return { maskedText, tokens };
 }
 
-function restoreGlossary(translatedText, tokens = []) {
+function restoreGlossaryWithReport(translatedText, tokens = []) {
   let result = String(translatedText || "");
-  if (!result || !Array.isArray(tokens) || !tokens.length) return result;
+  const missingTokens = [];
+  if (!result || !Array.isArray(tokens) || !tokens.length) {
+    return { text: result, missingTokens };
+  }
   for (const token of tokens) {
     const pattern = new RegExp(`_{1,2}\\s*BABEL_TERM_${token.index}\\s*_{1,2}`, "gi");
-    result = result.replace(pattern, () => token.target);
+    let matched = false;
+    result = result.replace(pattern, () => {
+      matched = true;
+      return token.target;
+    });
+    if (!matched && !token.isUserPlaceholder) {
+      missingTokens.push(token);
+    }
   }
-  return result;
+  return { text: result, missingTokens };
+}
+
+function restoreGlossary(translatedText, tokens = []) {
+  return restoreGlossaryWithReport(translatedText, tokens).text;
 }
 
 function applyGlossary(text, glossary = []) {
@@ -258,59 +289,82 @@ function offlineFallback(text, src, tgt) {
   return null;
 }
 
-// Chunked batching for long documents (>5000 chars or API chunk limits)
-function chunkText(text, maxChars = GOOGLE_CHUNK_SIZE) {
+const GRAPHEME_SEGMENTER = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+function splitGraphemes(str) {
+  if (!str) return [];
+  if (GRAPHEME_SEGMENTER) {
+    return Array.from(GRAPHEME_SEGMENTER.segment(str), (s) => s.segment);
+  }
+  return Array.from(str);
+}
+
+// Chunked batching using encodeURIComponent byte budgets while preserving grapheme clusters & surrogate pairs
+function chunkText(text, maxEncodedBytes = GOOGLE_CHUNK_SIZE) {
   const input = String(text || "");
   if (!input) return [];
-  if (input.length <= maxChars) return [input];
+  if (encodeURIComponent(input).length <= maxEncodedBytes) return [input];
 
+  const graphemes = splitGraphemes(input);
   const chunks = [];
-  let remaining = input;
+  let current = "";
 
-  while (remaining.length > maxChars) {
-    const slice = remaining.slice(0, maxChars);
-    let splitIdx = -1;
-
-    // Prefer paragraph, then newline, then sentence boundary, then space
-    const paraIdx = slice.lastIndexOf("\n\n");
-    const lineIdx = slice.lastIndexOf("\n");
-    const sentMatch = [...slice.matchAll(/[.!?]\s+/g)].pop();
+  const flushWithBoundary = (buf) => {
+    if (!buf) return "";
+    // Try natural boundary if buf is large enough
+    const paraIdx = buf.lastIndexOf("\n\n");
+    const lineIdx = buf.lastIndexOf("\n");
+    const sentMatch = [...buf.matchAll(/[.!?]\s+/g)].pop();
     const sentIdx = sentMatch ? sentMatch.index + sentMatch[0].length : -1;
-    const spaceIdx = slice.lastIndexOf(" ");
+    const spaceIdx = buf.lastIndexOf(" ");
 
-    if (paraIdx > maxChars * 0.3) splitIdx = paraIdx + 2;
-    else if (lineIdx > maxChars * 0.3) splitIdx = lineIdx + 1;
-    else if (sentIdx > maxChars * 0.3) splitIdx = sentIdx;
-    else if (spaceIdx > maxChars * 0.3) splitIdx = spaceIdx + 1;
-    else splitIdx = maxChars;
+    let splitIdx = -1;
+    if (paraIdx > buf.length * 0.3) splitIdx = paraIdx + 2;
+    else if (lineIdx > buf.length * 0.3) splitIdx = lineIdx + 1;
+    else if (sentIdx > buf.length * 0.3) splitIdx = sentIdx;
+    else if (spaceIdx > buf.length * 0.3) splitIdx = spaceIdx + 1;
 
-    // Never split inside a __BABEL_TERM_N__ glossary placeholder
-    for (const m of remaining.matchAll(/__BABEL_TERM_\d+__/g)) {
-      const start = m.index;
-      const end = start + m[0].length;
-      if (splitIdx > start && splitIdx < end) {
-        splitIdx = start > 0 ? start : end;
-        break;
+    if (splitIdx > 0 && splitIdx < buf.length) {
+      // Never split inside __BABEL_TERM_N__
+      for (const m of buf.matchAll(/__BABEL_TERM_\d+__/g)) {
+        if (splitIdx > m.index && splitIdx < m.index + m[0].length) {
+          splitIdx = m.index > 0 ? m.index : -1;
+          break;
+        }
       }
     }
 
-    // Never split between a UTF-16 high surrogate (0xD800..0xDBFF) and low surrogate (0xDC00..0xDFFF)
-    if (splitIdx > 0 && splitIdx < remaining.length) {
-      const code = remaining.charCodeAt(splitIdx);
-      const prevCode = remaining.charCodeAt(splitIdx - 1);
-      if (code >= 0xDC00 && code <= 0xDFFF && prevCode >= 0xD800 && prevCode <= 0xDBFF) {
-        splitIdx -= 1;
-      }
+    if (splitIdx > 0 && splitIdx < buf.length) {
+      chunks.push(buf.slice(0, splitIdx));
+      return buf.slice(splitIdx);
     }
-    if (splitIdx === 0) {
-      splitIdx = Math.min(remaining.length, 2);
-    }
+    chunks.push(buf);
+    return "";
+  };
 
-    chunks.push(remaining.slice(0, splitIdx));
-    remaining = remaining.slice(splitIdx);
+  for (let i = 0; i < graphemes.length; i++) {
+    const seg = graphemes[i];
+    const candidate = current + seg;
+    if (encodeURIComponent(candidate).length <= maxEncodedBytes) {
+      current = candidate;
+    } else if (current) {
+      const remainder = flushWithBoundary(current);
+      if (remainder && encodeURIComponent(remainder + seg).length <= maxEncodedBytes) {
+        current = remainder + seg;
+      } else {
+        if (remainder) chunks.push(remainder);
+        current = seg;
+      }
+    } else {
+      // Single grapheme exceeds budget: push as-is to avoid infinite loop
+      chunks.push(seg);
+      current = "";
+    }
   }
 
-  if (remaining.length > 0) chunks.push(remaining);
+  if (current) chunks.push(current);
   return chunks;
 }
 
@@ -318,9 +372,15 @@ function chunkText(text, maxChars = GOOGLE_CHUNK_SIZE) {
 const TIMESTAMP_LINE_RE = /^(\d{1,3}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{1,3}:\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}\.\d{3})(?:\s+(.*))?$/;
 
 function parseSubtitles(raw, formatHint = "") {
-  const normalized = String(raw || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const normalized = String(raw || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/^\n+/, "")
+    .replace(/\n+$/, "");
   const lines = normalized.split("\n");
-  const isVtt = formatHint.toLowerCase() === "vtt" || /^WEBVTT\b/i.test(lines[0] || "");
+  const firstNonEmpty = lines.find((l) => l.trim() !== "") || "";
+  const isVtt = formatHint.toLowerCase() === "vtt" || /^WEBVTT\b/i.test(firstNonEmpty);
   const format = isVtt ? "vtt" : "srt";
 
   const blocks = normalized.split(/\n{2,}/);
@@ -341,22 +401,50 @@ function parseSubtitles(raw, formatHint = "") {
       return;
     }
 
-    const tsLineIdx = blockLines.findIndex((line) => TIMESTAMP_LINE_RE.test(line.trim()));
-    if (tsLineIdx === -1) return;
-
-    const match = blockLines[tsLineIdx].trim().match(TIMESTAMP_LINE_RE);
-    const idLines = blockLines.slice(0, tsLineIdx).map((l) => l.trim()).filter(Boolean);
-    const id = idLines.length > 0 ? idLines[idLines.length - 1] : null;
-    const textLines = blockLines.slice(tsLineIdx + 1);
-
-    cues.push({
-      id,
-      start: match[1],
-      end: match[2],
-      settings: match[3] ? match[3].trim() : "",
-      text: textLines.join("\n")
+    // Handle tight SRT/VTT cues without blank separator lines
+    const tsIndices = [];
+    blockLines.forEach((line, idx) => {
+      if (TIMESTAMP_LINE_RE.test(line.trim())) tsIndices.push(idx);
     });
+    if (tsIndices.length === 0) return;
+
+    for (let t = 0; t < tsIndices.length; t++) {
+      const tsLineIdx = tsIndices[t];
+      const prevTsIdx = t > 0 ? tsIndices[t - 1] : -1;
+      const nextTsIdx = t + 1 < tsIndices.length ? tsIndices[t + 1] : blockLines.length;
+
+      const match = blockLines[tsLineIdx].trim().match(TIMESTAMP_LINE_RE);
+      let id = null;
+      if (t === 0) {
+        const idLines = blockLines.slice(0, tsLineIdx).map((l) => l.trim()).filter(Boolean);
+        id = idLines.length > 0 ? idLines[idLines.length - 1] : null;
+      } else {
+        // Check if the line immediately before this timestamp is a numeric cue ID
+        const candidateIdx = tsLineIdx - 1;
+        if (candidateIdx > prevTsIdx && /^\d+$/.test(blockLines[candidateIdx].trim())) {
+          id = blockLines[candidateIdx].trim();
+        }
+      }
+
+      let textEndIdx = nextTsIdx;
+      if (t + 1 < tsIndices.length && tsIndices[t + 1] - 1 > tsLineIdx && /^\d+$/.test(blockLines[tsIndices[t + 1] - 1].trim())) {
+        textEndIdx = tsIndices[t + 1] - 1;
+      }
+      const textLines = blockLines.slice(tsLineIdx + 1, textEndIdx);
+
+      cues.push({
+        id,
+        start: match[1],
+        end: match[2],
+        settings: match[3] ? match[3].trim() : "",
+        text: textLines.join("\n")
+      });
+    }
   });
+
+  if (cues.length === 0) {
+    throw new Error("No valid subtitle cues found");
+  }
 
   return { format, header, cues };
 }
@@ -392,11 +480,27 @@ function exportSubtitles(parsedDoc, translatedCueTexts = null) {
 }
 
 // Fetch with AbortController timeout and bounded retries
+function parseRetryAfterMs(res) {
+  if (!res || !res.headers || typeof res.headers.get !== "function") return 0;
+  const raw = res.headers.get("retry-after");
+  if (!raw) return 0;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec >= 0) {
+    return Math.min(sec * 1000, 10000);
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), 10000);
+  }
+  return 0;
+}
+
 async function fetchWithTimeoutAndRetry(url, {
   signal,
   timeoutMs = 8000,
   maxRetries = 2,
   retryDelayMs = 250,
+  parseJson = false,
   fetchImpl = typeof fetch !== "undefined" ? fetch : null,
   sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms))
 } = {}) {
@@ -417,15 +521,26 @@ async function fetchWithTimeoutAndRetry(url, {
       signal.addEventListener("abort", onOuterAbort, { once: true });
     }
 
+    let retryAfterMs = 0;
     const timer = setTimeout(() => attemptController.abort(), timeoutMs);
     try {
       const res = await fetchImpl(url, { signal: attemptController.signal });
-      if (res.ok) return res;
+      if (res.ok) {
+        if (parseJson) {
+          const data = await res.json();
+          return { res, data };
+        }
+        return res;
+      }
 
       const transient = res.status === 429 || (res.status >= 500 && res.status <= 599);
       if (!transient || attempt === maxRetries) {
+        if (parseJson) {
+          return { res, data: null };
+        }
         return res;
       }
+      retryAfterMs = parseRetryAfterMs(res);
       lastError = new Error(`HTTP ${res.status}`);
     } catch (err) {
       if (signal && signal.aborted) {
@@ -447,8 +562,9 @@ async function fetchWithTimeoutAndRetry(url, {
       }
     }
 
-    if (retryDelayMs > 0) {
-      await sleepImpl(retryDelayMs * (attempt + 1));
+    const waitMs = retryAfterMs > 0 ? retryAfterMs : (retryDelayMs > 0 ? retryDelayMs * (attempt + 1) : 0);
+    if (waitMs > 0) {
+      await sleepImpl(waitMs);
     }
   }
 
@@ -464,37 +580,57 @@ function createTranslator({
 } = {}) {
   let activeController = null;
   let latestRequestId = 0;
+  const tmCache = new Map();
+
+  function cancel() {
+    latestRequestId++;
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+  }
 
   async function translateChunkGoogle(chunk, src, tgt, signal) {
+    const cacheKey = `google:${src}:${tgt}:${chunk}`;
+    if (tmCache.has(cacheKey)) return tmCache.get(cacheKey);
     const googleUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(src)}&tl=${encodeURIComponent(tgt)}&dt=t&q=${encodeURIComponent(chunk)}`;
-    const gRes = await fetchWithTimeoutAndRetry(googleUrl, {
-      signal, timeoutMs, maxRetries, retryDelayMs, fetchImpl, sleepImpl
+    const { res: gRes, data: gData } = await fetchWithTimeoutAndRetry(googleUrl, {
+      signal, timeoutMs, maxRetries, retryDelayMs, parseJson: true, fetchImpl, sleepImpl
     });
     if (!gRes.ok) throw new Error(`Google GTX HTTP ${gRes.status}`);
-    const gData = await gRes.json();
     if (!Array.isArray(gData) || !Array.isArray(gData[0])) {
       throw new Error("Invalid Google GTX response");
     }
     const translated = gData[0].map((part) => (Array.isArray(part) && part[0] ? part[0] : "")).join("");
     if (!translated) throw new Error("Empty Google GTX translation");
     const detectedLang = typeof gData[2] === "string" ? gData[2] : null;
-    return { translated, detectedLang };
+    const out = { translated, detectedLang };
+    tmCache.set(cacheKey, out);
+    return out;
   }
 
   async function translateChunkMyMemory(chunk, src, tgt, signal) {
     if (src === "auto") {
       throw new Error("MyMemory does not support Auto-Detect");
     }
+    const cacheKey = `mymemory:${src}:${tgt}:${chunk}`;
+    if (tmCache.has(cacheKey)) return tmCache.get(cacheKey);
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=${encodeURIComponent(src)}|${encodeURIComponent(tgt)}`;
-    const res = await fetchWithTimeoutAndRetry(url, {
-      signal, timeoutMs, maxRetries, retryDelayMs, fetchImpl, sleepImpl
+    const { res, data } = await fetchWithTimeoutAndRetry(url, {
+      signal, timeoutMs, maxRetries, retryDelayMs, parseJson: true, fetchImpl, sleepImpl
     });
     if (!res.ok) throw new Error(`MyMemory HTTP ${res.status}`);
-    const data = await res.json();
-    if (!data || Number(data.responseStatus) !== 200 || !data.responseData || typeof data.responseData.translatedText !== "string" || !data.responseData.translatedText) {
+    if (
+      !data ||
+      Number(data.responseStatus) !== 200 ||
+      !data.responseData ||
+      typeof data.responseData.translatedText !== "string" ||
+      !data.responseData.translatedText.trim()
+    ) {
       const detail = data && data.responseDetails ? data.responseDetails : `status ${data?.responseStatus ?? "unknown"}`;
       throw new Error(`MyMemory rejected request (${detail})`);
     }
+    tmCache.set(cacheKey, data.responseData.translatedText);
     return data.responseData.translatedText;
   }
 
@@ -539,13 +675,22 @@ function createTranslator({
         if (requestId !== latestRequestId || controller.signal.aborted) {
           return { aborted: true };
         }
-        if (provider === "google") {
-          const res = await translateChunkGoogle(chunk, src, tgt, controller.signal);
-          outputs.push(preserveChunkBoundaryWhitespace(chunk, res.translated, hasNextChunk));
-          if (!detectedLang && res.detectedLang) detectedLang = res.detectedLang;
-        } else {
-          const translatedChunk = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
-          outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedChunk, hasNextChunk));
+        try {
+          if (provider === "google") {
+            const res = await translateChunkGoogle(chunk, src, tgt, controller.signal);
+            outputs.push(preserveChunkBoundaryWhitespace(chunk, res.translated, hasNextChunk));
+            if (!detectedLang && res.detectedLang) detectedLang = res.detectedLang;
+          } else {
+            const translatedChunk = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
+            outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedChunk, hasNextChunk));
+          }
+        } catch (chunkErr) {
+          if (outputs.length > 0) {
+            chunkErr.partialText = restoreGlossaryWithReport(outputs.join(""), tokens).text;
+            chunkErr.completedChunks = outputs.length;
+            chunkErr.totalChunks = chunks.length;
+          }
+          throw chunkErr;
         }
       }
 
@@ -553,9 +698,11 @@ function createTranslator({
         return { aborted: true };
       }
 
+      const restored = restoreGlossaryWithReport(outputs.join(""), tokens);
       return {
         aborted: false,
-        text: restoreGlossary(outputs.join(""), tokens),
+        text: restored.text,
+        glossaryWarnings: restored.missingTokens.length > 0 ? restored.missingTokens.map((t) => t.placeholder) : [],
         detectedLang,
         chunkCount: chunks.length
       };
@@ -567,6 +714,7 @@ function createTranslator({
       return {
         status: "ok",
         text: gOut.text,
+        glossaryWarnings: gOut.glossaryWarnings || [],
         engine: "Google GTX",
         detectedLang: gOut.detectedLang,
         chunkCount: gOut.chunkCount,
@@ -579,9 +727,9 @@ function createTranslator({
 
       if (src === "auto") {
         return {
-          status: "unavailable",
-          text: "",
-          engine: null,
+          status: googleErr.partialText ? "partial" : "unavailable",
+          text: googleErr.partialText || "",
+          engine: googleErr.partialText ? "Google GTX (Partial)" : null,
           error: `Google GTX failed (${googleErr.message}) and MyMemory does not support Auto-Detect. Select a specific source language.`,
           aborted: false
         };
@@ -593,6 +741,7 @@ function createTranslator({
         return {
           status: "ok",
           text: mOut.text,
+          glossaryWarnings: mOut.glossaryWarnings || [],
           engine: "MyMemory",
           detectedLang: null,
           chunkCount: mOut.chunkCount,
@@ -611,10 +760,11 @@ function createTranslator({
             aborted: false
           };
         }
+        const partialText = mmErr.partialText || googleErr.partialText || "";
         return {
-          status: "unavailable",
-          text: "",
-          engine: null,
+          status: partialText ? "partial" : "unavailable",
+          text: partialText,
+          engine: partialText ? "Partial Translation" : null,
           error: `Translation unavailable (${mmErr.message}).`,
           aborted: false
         };
@@ -622,7 +772,7 @@ function createTranslator({
     }
   }
 
-  return { translate, getLatestRequestId: () => latestRequestId };
+  return { translate, cancel, getLatestRequestId: () => latestRequestId };
 }
 
 // ============================================================================
@@ -681,10 +831,17 @@ if (typeof document !== "undefined") {
 
     function normalizeSelectLangCode(code, selectEl, fallback = "auto") {
       if (!code || !selectEl) return fallback;
-      const aliases = { zh: "zh-CN", iw: "he", in: "id", fil: "tl" };
-      const mapped = aliases[code] || code;
-      const hasExact = Array.from(selectEl.options).some((o) => o.value === mapped);
-      return hasExact ? mapped : fallback;
+      const raw = String(code).trim();
+      const lower = raw.toLowerCase();
+      const aliases = { zh: "zh-CN", "zh-hans": "zh-CN", "zh-hant": "zh-TW", iw: "he", in: "id", fil: "tl" };
+      const mapped = aliases[lower] || raw;
+      const options = Array.from(selectEl.options);
+      const exact = options.find((o) => o.value.toLowerCase() === mapped.toLowerCase());
+      if (exact) return exact.value;
+      const base = mapped.split(/[-_]/)[0].toLowerCase();
+      const baseMapped = aliases[base] || base;
+      const baseMatch = options.find((o) => o.value.toLowerCase() === baseMapped.toLowerCase());
+      return baseMatch ? baseMatch.value : fallback;
     }
 
     function setBannerStatus(msg, level = "ok", badgeText = null) {
@@ -834,7 +991,8 @@ if (typeof document !== "undefined") {
     function getHistory() {
       try {
         const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
-        return Array.isArray(parsed) ? parsed : [];
+        const arr = Array.isArray(parsed) ? parsed : [];
+        return arr.filter((item) => item && typeof item === "object" && !Array.isArray(item));
       } catch {
         return [];
       }

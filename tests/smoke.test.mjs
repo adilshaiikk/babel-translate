@@ -356,3 +356,111 @@ test("accessible labels, deferred URL revocation, and getHistory array guard are
   assert.equal(deferredMatches.length, 2);
   assert.match(js, /Array\.isArray\(parsed\)\s*\?\s*parsed\s*:\s*\[\]/);
 });
+
+
+test('glossary single-pass Unicode boundaries prevent self-collision and preserve user __BABEL_TERM_N__', () => {
+  const glossary = [
+    { source: 'API', target: 'API-Spec' },
+    { source: 'API-Spec', target: 'Should-Not-Collide' },
+    { source: 'café', target: 'coffee' },
+  ];
+  const input = 'Use API and __BABEL_TERM_0__ at café, not APIs or décafé.';
+  const { maskedText, tokens } = app.protectWithGlossary(input, glossary);
+  const restored = app.restoreGlossary(maskedText, tokens);
+  assert.equal(restored, 'Use API-Spec and __BABEL_TERM_0__ at coffee, not APIs or décafé.');
+});
+
+test('chunkText enforces encodeURIComponent byte budget for CJK and emoji without splitting graphemes', () => {
+  const cjk = '漢'.repeat(120); // 120 * 9 = 1080 encoded bytes
+  const chunks = app.chunkText(cjk, 450);
+  assert.ok(chunks.length >= 3);
+  for (const c of chunks) {
+    assert.ok(encodeURIComponent(c).length <= 450, `Chunk exceeded 450 encoded bytes: ${encodeURIComponent(c).length}`);
+  }
+  assert.equal(chunks.join(''), cjk);
+
+  const emojis = '👨‍👩‍👧‍👦'.repeat(20);
+  const eChunks = app.chunkText(emojis, 450);
+  assert.equal(eChunks.join(''), emojis);
+});
+
+test('translator.cancel(), Retry-After, whitespace-only MyMemory rejection, and partial chunk preservation', async () => {
+  let attempt = 0;
+  const slept = [];
+  const translator = app.createTranslator({
+    maxRetries: 1,
+    retryDelayMs: 50,
+    sleepImpl: async (ms) => slept.push(ms),
+    fetchImpl: async (url) => {
+      attempt++;
+      if (url.includes('translate.googleapis.com')) {
+        if (attempt === 1) {
+          return { ok: false, status: 429, headers: new Map([['retry-after', '1']]) };
+        }
+        return { ok: true, status: 200, json: async () => [[['Hola', 'Hello']], null, 'en'] };
+      }
+      return { ok: false, status: 500 };
+    },
+  });
+  const res = await translator.translate({ text: 'Hello', src: 'en', tgt: 'es' });
+  assert.equal(res.status, 'ok');
+  assert.equal(slept[0], 1000);
+
+  // Whitespace-only MyMemory rejection
+  const mmTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+      return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: '   ' } }) };
+    },
+  });
+  const mmRes = await mmTranslator.translate({ text: 'Quantum', src: 'en', tgt: 'es' });
+  assert.equal(mmRes.status, 'unavailable');
+
+  // Partial chunk preservation when later chunk fails
+  let chunkCall = 0;
+  const partialTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async () => {
+      chunkCall++;
+      if (chunkCall === 1) {
+        return { ok: true, status: 200, json: async () => [[['Part1 ', 'Part1 ']], null, 'en'] };
+      }
+      return { ok: false, status: 500 };
+    },
+  });
+  const longText = 'A'.repeat(1900) + ' ' + 'B'.repeat(100);
+  const partialRes = await partialTranslator.translate({ text: longText, src: 'auto', tgt: 'es' });
+  assert.equal(partialRes.status, 'partial');
+  assert.match(partialRes.text, /Part1/);
+
+  // Cancel increments request id
+  const beforeId = partialTranslator.getLatestRequestId();
+  partialTranslator.cancel();
+  assert.equal(partialTranslator.getLatestRequestId(), beforeId + 1);
+});
+
+test('parseSubtitles handles leading newlines before WEBVTT, tight SRT cues, trailing EOF, and rejects 0-cue', () => {
+  const vtt = '\n\nWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n\n';
+  const parsedVtt = app.parseSubtitles(vtt);
+  assert.equal(parsedVtt.format, 'vtt');
+  assert.equal(parsedVtt.cues.length, 1);
+
+  const tightSrt = '1\n00:00:01,000 --> 00:00:02,000\nFirst\n2\n00:00:03,000 --> 00:00:04,000\nSecond\n';
+  const parsedSrt = app.parseSubtitles(tightSrt, 'srt');
+  assert.equal(parsedSrt.cues.length, 2);
+  assert.equal(parsedSrt.cues[0].text, 'First');
+  assert.equal(parsedSrt.cues[1].text, 'Second');
+
+  assert.throws(() => app.parseSubtitles('NOT A SUBTITLE FILE'), /No valid subtitle cues/);
+});
+
+test('loadGlossary recovers from [null] and index.html includes CSP meta', () => {
+  const fakeStorage = { getItem: () => JSON.stringify([null, 123, { source: 'AI', target: 'IA' }]) };
+  const loaded = app.loadGlossary(fakeStorage);
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].source, 'AI');
+
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  assert.match(html, /<meta http-equiv="Content-Security-Policy"/i);
+});
