@@ -1097,6 +1097,9 @@ if (typeof document !== "undefined") {
         if (res.quality && res.quality.outcome === "WARN") {
           res.quality.reasons.forEach((r) => cueWarnings.add(r));
         }
+        if (Array.isArray(res.glossaryWarnings) && res.glossaryWarnings.length > 0) {
+          cueWarnings.add(`Glossary warning: ${res.glossaryWarnings.length} protected term placeholder(s) lost or corrupted (${res.glossaryWarnings.join(", ")})`);
+        }
         translatedCues.push(res.text);
       }
 
@@ -1208,13 +1211,20 @@ if (typeof document !== "undefined") {
       }
 
       const engineName = result.engine || "Unknown";
-      const isWarn = quality.outcome === "WARN" || text.length > LONG_DOC_WARNING_CHARS;
+      const glossaryWarnings = Array.isArray(result.glossaryWarnings) ? result.glossaryWarnings : [];
+      const hasGlossaryWarnings = glossaryWarnings.length > 0;
+      const isWarn = quality.outcome === "WARN" || text.length > LONG_DOC_WARNING_CHARS || hasGlossaryWarnings;
       const batchNote = result.chunkCount > 1 ? ` (${result.chunkCount} chunks)` : "";
       const longWarn = text.length > LONG_DOC_WARNING_CHARS ? " — >5000 char document chunked" : "";
+      const glossaryWarn = hasGlossaryWarnings
+        ? ` — Glossary warning: ${glossaryWarnings.length} protected term placeholder(s) lost or corrupted (${glossaryWarnings.join(", ")})`
+        : "";
       const warnSuffix = quality.reasons.length > 0 ? ` — Warning: ${quality.reasons.join(" ")}` : "";
-      const badge = quality.outcome === "WARN" ? `WARN · ${engineName.toUpperCase()}` : engineName.toUpperCase();
+      const badge = (quality.outcome === "WARN" || hasGlossaryWarnings)
+        ? `WARN · ${engineName.toUpperCase()}`
+        : engineName.toUpperCase();
       setBannerStatus(
-        `Provider: ${engineName}${batchNote}${longWarn}${warnSuffix}`,
+        `Provider: ${engineName}${batchNote}${longWarn}${glossaryWarn}${warnSuffix}`,
         isWarn ? "warn" : "ok",
         badge,
         `PROVIDER: ${engineName.toUpperCase()}`
@@ -1335,7 +1345,10 @@ if (typeof document !== "undefined") {
 
     if (copyBtn) {
       copyBtn.addEventListener("click", async () => {
-        if (!targetTextEl || !targetTextEl.value) return;
+        if (!targetTextEl || !targetTextEl.value.trim()) {
+          setBannerStatus("Nothing to copy yet. Translate some text first.", "warn");
+          return;
+        }
         try {
           await navigator.clipboard.writeText(targetTextEl.value);
           setBannerStatus("Copied to clipboard!", "ok");
@@ -1349,7 +1362,10 @@ if (typeof document !== "undefined") {
 
     if (speakBtn) {
       speakBtn.addEventListener("click", () => {
-        if (!targetTextEl || !targetTextEl.value) return;
+        if (!targetTextEl || !targetTextEl.value.trim()) {
+          setBannerStatus("Nothing to speak yet. Translate some text first.", "warn");
+          return;
+        }
         if (!("speechSynthesis" in window)) {
           setBannerStatus("Text-to-speech not supported in this browser.", "warn");
           return;
@@ -1388,10 +1404,21 @@ if (typeof document !== "undefined") {
           micBtn.classList.remove("listening");
         };
 
-        recognition.onerror = () => {
+        recognition.onerror = (event) => {
           isListening = false;
           micBtn.classList.remove("listening");
-          setBannerStatus("Voice input error.", "error", "ERROR");
+          const code = event && event.error ? String(event.error) : "";
+          let voiceErrMsg = "Voice input error: check microphone permissions and audio device, then try again.";
+          if (code === "not-allowed" || code === "service-not-allowed") {
+            voiceErrMsg = "Voice input blocked: allow microphone access in your browser settings and try again.";
+          } else if (code === "no-speech") {
+            voiceErrMsg = "Voice input: no speech detected. Speak closer to the microphone and try again.";
+          } else if (code === "audio-capture") {
+            voiceErrMsg = "Voice input error: no microphone detected. Check your audio input device.";
+          } else if (code === "network") {
+            voiceErrMsg = "Voice input error: speech recognition network error. Check your connection and try again.";
+          }
+          setBannerStatus(voiceErrMsg, "error");
         };
 
         micBtn.addEventListener("click", () => {
@@ -1406,7 +1433,7 @@ if (typeof document !== "undefined") {
               micBtn.classList.add("listening");
               setBannerStatus(voiceCfg.warning || "Listening...", voiceCfg.warning ? "warn" : "ok");
             } catch {
-              setBannerStatus("Could not start voice input.", "error");
+              setBannerStatus("Could not start voice input: check microphone permissions or reload the page.", "error");
             }
           }
         });
@@ -1574,7 +1601,7 @@ if (typeof document !== "undefined") {
         const isActive = idx === paletteActiveIndex;
         item.classList.toggle("active", isActive);
         item.setAttribute("aria-selected", isActive ? "true" : "false");
-        if (isActive) item.scrollIntoView({ block: "nearest" });
+        if (isActive && typeof item.scrollIntoView === "function") item.scrollIntoView({ block: "nearest" });
       });
     }
 
