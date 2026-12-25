@@ -269,7 +269,6 @@ select {
   font-size: 0.95rem;
   font-weight: 500;
   cursor: pointer;
-  outline: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2300f0ff' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 10px center;
@@ -322,7 +321,6 @@ select {
   resize: vertical;
   background: transparent;
   border: none;
-  outline: none;
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 1.08rem;
@@ -535,7 +533,6 @@ select {
   background: rgba(0, 0, 0, 0.35);
   color: var(--text-primary);
   font-size: 0.95rem;
-  outline: none;
   margin-bottom: 10px;
 }
 
@@ -560,14 +557,17 @@ select {
   justify-content: space-between;
   padding: 9px 12px;
   border-radius: var(--radius-sm);
+  border: 1px solid transparent;
   cursor: pointer;
   font-size: 0.9rem;
   color: var(--text-secondary);
 }
 
 .palette-item:hover,
+.palette-item.active,
 .palette-item.selected {
-  background: rgba(0, 240, 255, 0.1);
+  background: rgba(0, 240, 255, 0.12);
+  border-color: var(--border-glow-cyan);
   color: var(--text-primary);
 }
 
@@ -627,7 +627,6 @@ select {
   width: 100%;
   max-height: 200px;
   border-radius: var(--radius-sm);
-  outline: none;
 }
 
 @media (max-width: 768px) {
@@ -636,31 +635,31 @@ select {
     gap: 16px;
   }
 
-  .nexus-nav {
+  .top-bar {
     flex-wrap: wrap;
     gap: 10px;
   }
 
-  .nav-actions {
+  .header-actions {
     width: 100%;
     justify-content: space-between;
   }
 
-  .panel {
+  .pane {
     padding: 14px;
   }
 
-  .panel-bar {
+  .pane-header {
     flex-wrap: wrap;
     gap: 8px;
   }
 
-  .editor-textarea {
+  .translator-textarea {
     min-height: 150px;
     font-size: 0.95rem;
   }
 
-  .panel-foot {
+  .pane-footer {
     flex-wrap: wrap;
     gap: 8px;
   }
@@ -760,9 +759,27 @@ select {
   padding: 6px 10px;
   color: var(--text-primary);
   font-size: 0.78rem;
-  outline: none;
 }
 
 .glossary-input:focus {
   border-color: var(--cyan);
+}
+
+/* Accessible keyboard focus indicators */
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible,
+.btn-ghost:focus-visible,
+.btn-icon:focus-visible,
+.btn-swap:focus-visible,
+.mode-pill:focus-visible,
+.lang-select:focus-visible,
+.palette-search:focus-visible,
+.glossary-input:focus-visible,
+.translator-textarea:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(0, 240, 255, 0.18);
 }

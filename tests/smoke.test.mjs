@@ -1151,3 +1151,387 @@ test('DOM wiring surfaces PARTIAL status for chunked failures, warns on partial 
   assert.ok(banner.classList.contains('status-error'));
   assert.match(statusMsg.textContent, /No valid subtitle cues/);
 });
+
+test('Regression: translateText() surfaces glossaryWarnings with WARN state and clear message', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) el.options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const glossaryJson = JSON.stringify([{ source: 'AcmeCloud', target: 'AcmeCloud' }]);
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: {
+      getItem: (k) => (k === 'babel_translate_glossary_v1' ? glossaryJson : null),
+      setItem: () => {},
+      removeItem: () => {}
+    },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    // Simulate MT dropping the __BABEL_TERM_0__ placeholder
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['Hola mundo sin termino', 'Hello world']], null, 'en']
+    })
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+  elements.get('source-text').value = 'Hello AcmeCloud world';
+  await elements.get('target-lang').dispatch('change');
+
+  assert.equal(elements.get('provider-badge').textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(elements.get('translation-status').textContent, 'WARN · GOOGLE GTX');
+  assert.ok(elements.get('status-banner').classList.contains('status-warn'));
+  assert.match(elements.get('status-msg').textContent, /Glossary warning:.*__BABEL_TERM_0__/);
+});
+
+test('Regression: Voice errors are isolated from #provider-badge/#translation-status, and empty Copy/Speak give status feedback', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      title: '',
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) el.options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'mic-btn', 'copy-btn', 'speak-btn', 'clear-btn', 'char-count',
+    'status-banner', 'status-msg', 'provider-badge', 'translation-status', 'latency-badge'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let recognitionInstance = null;
+  class MockSpeechRecognition {
+    constructor() {
+      recognitionInstance = this;
+      this.lang = '';
+    }
+    start() {}
+    stop() {}
+  }
+
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const mockWindow = {
+    SpeechRecognition: MockSpeechRecognition,
+    speechSynthesis: { cancel: () => {}, speak: () => {} }
+  };
+
+  const sandbox = {
+    document: mockDocument,
+    window: mockWindow,
+    navigator: { language: 'en-US', clipboard: { writeText: async () => {} } },
+    SpeechSynthesisUtterance: function (t) { this.text = t; },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['Hola', 'Hello']], null, 'en']
+    })
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  const statusBanner = elements.get('status-banner');
+  const statusMsg = elements.get('status-msg');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+
+  // 1. Empty-state Copy and Speak give clear warn feedback instead of silent no-ops
+  await elements.get('copy-btn').dispatch('click');
+  assert.ok(statusBanner.classList.contains('status-warn'));
+  assert.match(statusMsg.textContent, /Nothing to copy/);
+
+  await elements.get('speak-btn').dispatch('click');
+  assert.ok(statusBanner.classList.contains('status-warn'));
+  assert.match(statusMsg.textContent, /Nothing to speak/);
+
+  // 2. Perform a valid translation, then trigger a Voice error
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+  elements.get('source-text').value = 'Hello';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(statusBadge.textContent, 'GOOGLE GTX');
+
+  await elements.get('mic-btn').dispatch('click');
+  assert.ok(recognitionInstance);
+  recognitionInstance.onerror({ error: 'not-allowed' });
+
+  // Provider and translation status badges must remain intact; banner shows actionable voice error
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(statusBadge.textContent, 'GOOGLE GTX');
+  assert.ok(statusBanner.classList.contains('status-error'));
+  assert.match(statusMsg.textContent, /Voice input blocked: allow microphone access/);
+});
+
+test('Regression: Ctrl+K language palette supports ArrowDown, ArrowUp, Enter, and Escape navigation', async () => {
+  const elements = new Map();
+  const makeEl = (id, tag = 'div') => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    let _innerHTML = '';
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      value: '',
+      textContent: '',
+      get innerHTML() { return _innerHTML; },
+      set innerHTML(v) {
+        _innerHTML = String(v);
+        if (_innerHTML === '') children.length = 0;
+      },
+      options: [],
+      children,
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) || null,
+      focus: () => {},
+      scrollIntoView: () => {},
+      click: async () => {
+        for (const fn of listeners.get('click') || []) await fn({ target: el });
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined && (id === 'source-lang' || id === 'target-lang')) {
+          el.options.push(node);
+        } else {
+          children.push(node);
+        }
+      },
+      querySelectorAll: (sel) => {
+        if (sel === '.palette-item') {
+          return children.filter((c) => c.classList.contains('palette-item') || String(c.className || '').split(/\s+/).includes('palette-item'));
+        }
+        return [];
+      },
+      dispatch: async (ev, evObj = {}) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el, preventDefault: () => {}, ...evObj });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'palette-trigger', 'lang-palette', 'palette-close', 'palette-search',
+    'palette-list', 'palette-mode-source', 'palette-mode-target'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+  elements.get('lang-palette').classList.add('hidden');
+
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createElement: (tag) => makeEl('', tag),
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async () => ({ ok: true, status: 200, json: async () => [[['Hola', 'Hello']], null, 'en'] })
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  const palette = elements.get('lang-palette');
+  const search = elements.get('palette-search');
+  const list = elements.get('palette-list');
+
+  // Open via Ctrl+K
+  for (const fn of docListeners.get('keydown') || []) {
+    fn({ ctrlKey: true, key: 'k', preventDefault: () => {} });
+  }
+  assert.equal(palette.classList.contains('hidden'), false);
+  assert.ok(list.children.length > 2);
+
+  // ArrowDown activates first item, ArrowUp wraps to last item, ArrowDown wraps back to first
+  await search.dispatch('keydown', { key: 'ArrowDown' });
+  assert.ok(list.children[0].classList.contains('active'));
+  assert.equal(list.children[0].getAttribute('aria-selected'), 'true');
+
+  await search.dispatch('keydown', { key: 'ArrowUp' });
+  assert.ok(list.children[list.children.length - 1].classList.contains('active'));
+
+  await search.dispatch('keydown', { key: 'ArrowDown' });
+  assert.ok(list.children[0].classList.contains('active'));
+
+  // Escape closes palette
+  for (const fn of docListeners.get('keydown') || []) {
+    fn({ key: 'Escape', preventDefault: () => {} });
+  }
+  assert.equal(palette.classList.contains('hidden'), true);
+
+  // Re-open, switch to Target mode, search Spanish, ArrowDown + Enter selects 'es' and closes
+  await elements.get('palette-trigger').dispatch('click');
+  await elements.get('palette-mode-target').dispatch('click');
+  search.value = 'Spanish';
+  await search.dispatch('input');
+  assert.equal(list.children.length, 1);
+  await search.dispatch('keydown', { key: 'ArrowDown' });
+  await search.dispatch('keydown', { key: 'Enter' });
+  assert.equal(elements.get('target-lang').value, 'es');
+  assert.equal(palette.classList.contains('hidden'), true);
+});
+
+test('Regression: styles.css, index.html, and README.md pass accessibility, mobile selector, version, and plain-language checks', () => {
+  const css = fs.readFileSync(path.join(root, 'styles.css'), 'utf8');
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+
+  // 1. Command palette .active and .selected styled together
+  assert.match(css, /\.palette-item\.active,\s*\.palette-item\.selected/);
+
+  // 2. Visible keyboard focus via :focus-visible
+  assert.match(css, /:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--cyan\)/s);
+
+  // 3. Mobile @media (max-width: 768px) targets real DOM classes, not dead selectors
+  const mobileBlockMatch = css.match(/@media\s*\(max-width:\s*768px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileBlockMatch, 'Missing @media (max-width: 768px) block');
+  const mobileBlock = mobileBlockMatch[1];
+  for (const dead of ['.nexus-nav', '.nav-actions', '.panel ', '.panel-bar', '.editor-textarea', '.panel-foot']) {
+    assert.ok(!mobileBlock.includes(dead), `Dead mobile selector still present: ${dead}`);
+  }
+  for (const real of ['.top-bar', '.header-actions', '.pane', '.pane-header', '.translator-textarea', '.pane-footer']) {
+    assert.ok(mobileBlock.includes(real), `Expected real mobile selector: ${real}`);
+  }
+
+  // 4. Version v1.3.1 and plain-language provider/fallback docs (no v1.3.0 or NEURAL MATRIX)
+  assert.ok(!html.includes('v1.3.0'));
+  assert.ok(!readme.includes('v1.3.0'));
+  assert.ok(html.includes('v1.3.1'));
+  assert.ok(readme.includes('v1.3.1'));
+  assert.ok(!html.includes('NEURAL MATRIX'));
+  assert.ok(!readme.includes('NEURAL MATRIX'));
+  assert.match(readme, /Google Translate GTX.*MyMemory.*Offline Phrasebook/s);
+});

@@ -1,9 +1,14 @@
-# Babel Translate (v1.3.0)
+# Babel Translate (v1.3.1)
 
 A fast, zero-dependency client-side translation web application supporting 100+ world languages, placeholder-protected glossary terminology, chunked long-document translation, timestamp-preserving SRT/VTT subtitles, Web Speech API voice/TTS, and `localStorage` history.
 
 ## Privacy Notice
 Text entered for translation is transmitted directly from your browser to third-party translation APIs (Google Translate GTX and MyMemory). Do not enter confidential or sensitive data.
+
+## Translation Providers & Fallback Behavior
+- **Primary Provider (Google Translate GTX)**: Handles `Auto-Detect` and all supported language pairs, including chunked long documents.
+- **Automatic Fallback (MyMemory)**: Used automatically when Google Translate GTX fails or is unavailable for explicit source-to-target language pairs (MyMemory does not support `Auto-Detect`).
+- **Offline Phrasebook Fallback**: When both network providers are unavailable, a built-in offline phrasebook handles common greetings and phrases; otherwise, an explicit unavailable/error status is shown without fabricating translations.
 
 ## Features
 - **100+ World Languages + Auto-Detect**: ISO-639-1 / BCP-47 language support with native names and `Auto-Detect` source mode (with explicit guards on language swap, voice input, and MyMemory).
