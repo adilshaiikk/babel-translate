@@ -629,12 +629,12 @@ select {
     gap: 16px;
   }
 
-  .topbar {
+  .nexus-nav {
     flex-wrap: wrap;
     gap: 10px;
   }
 
-  .topbar-actions {
+  .nav-actions {
     width: 100%;
     justify-content: space-between;
   }
@@ -643,17 +643,17 @@ select {
     padding: 14px;
   }
 
-  .panel-header {
+  .panel-bar {
     flex-wrap: wrap;
     gap: 8px;
   }
 
-  .text-input {
+  .editor-textarea {
     min-height: 150px;
     font-size: 0.95rem;
   }
 
-  .panel-footer {
+  .panel-foot {
     flex-wrap: wrap;
     gap: 8px;
   }

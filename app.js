@@ -1030,6 +1030,8 @@ if (typeof document !== "undefined") {
         li.className = "history-item";
         li.innerHTML = formatHistoryItemHtml(item);
         li.addEventListener("click", () => {
+          clearTimeout(debounceTimer);
+          translator.cancel();
           activeSubtitleRunId++;
           activeSubtitleDoc = null;
           activeTranslatedCues = null;
@@ -1054,12 +1056,24 @@ if (typeof document !== "undefined") {
         }
         updateCharCount();
         clearTimeout(debounceTimer);
+        if (!sourceTextEl.value.trim()) {
+          translator.cancel();
+          if (targetTextEl) targetTextEl.value = "";
+          if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
+          setBannerStatus("Ready.", "ok", "READY");
+          return;
+        }
         debounceTimer = setTimeout(translateText, 450);
       });
     }
 
-    if (sourceLangEl) sourceLangEl.addEventListener("change", translateText);
-    if (targetLangEl) targetLangEl.addEventListener("change", translateText);
+    const onLangSelectChange = () => {
+      clearTimeout(debounceTimer);
+      translator.cancel();
+      translateText();
+    };
+    if (sourceLangEl) sourceLangEl.addEventListener("change", onLangSelectChange);
+    if (targetLangEl) targetLangEl.addEventListener("change", onLangSelectChange);
 
     if (swapBtn) {
       swapBtn.addEventListener("click", () => {
@@ -1079,6 +1093,8 @@ if (typeof document !== "undefined") {
           targetTextEl.value = tmpText;
           updateCharCount();
         }
+        clearTimeout(debounceTimer);
+        translator.cancel();
         translateText();
       });
     }
@@ -1125,6 +1141,8 @@ if (typeof document !== "undefined") {
         recognition.onresult = (event) => {
           const transcript = event.results[0][0].transcript;
           if (sourceTextEl) {
+            clearTimeout(debounceTimer);
+            translator.cancel();
             sourceTextEl.value = transcript;
             updateCharCount();
             translateText();
@@ -1163,6 +1181,8 @@ if (typeof document !== "undefined") {
 
     if (clearBtn) {
       clearBtn.addEventListener("click", () => {
+        clearTimeout(debounceTimer);
+        translator.cancel();
         activeSubtitleRunId++;
         activeSubtitleDoc = null;
         activeTranslatedCues = null;
@@ -1215,6 +1235,8 @@ if (typeof document !== "undefined") {
     async function handleMediaFile(file) {
       if (!file) return;
       clearMediaPreview();
+      clearTimeout(debounceTimer);
+      translator.cancel();
       activeSubtitleRunId++;
       activeSubtitleDoc = null;
       activeTranslatedCues = null;
@@ -1304,8 +1326,22 @@ if (typeof document !== "undefined") {
     }
 
     // --- Language Palette (Ctrl+K) ---
+    let paletteActiveIndex = -1;
+
+    function updatePaletteActiveItem() {
+      if (!paletteListEl) return;
+      const items = Array.from(paletteListEl.querySelectorAll(".palette-item"));
+      items.forEach((item, idx) => {
+        const isActive = idx === paletteActiveIndex;
+        item.classList.toggle("active", isActive);
+        item.setAttribute("aria-selected", isActive ? "true" : "false");
+        if (isActive) item.scrollIntoView({ block: "nearest" });
+      });
+    }
+
     function renderPaletteList(query = "") {
       if (!paletteListEl) return;
+      paletteActiveIndex = -1;
       const q = query.trim().toLowerCase();
       const sourceOptions = paletteMode === "source"
         ? [{ code: "auto", name: "Auto-Detect", native: "Detect" }, ...LANGUAGES]
@@ -1338,6 +1374,7 @@ if (typeof document !== "undefined") {
     function openPalette() {
       if (!langPaletteEl) return;
       langPaletteEl.classList.remove("hidden");
+      langPaletteEl.setAttribute("aria-hidden", "false");
       if (paletteSearchEl) {
         paletteSearchEl.value = "";
         renderPaletteList("");
@@ -1348,6 +1385,7 @@ if (typeof document !== "undefined") {
     function closePalette() {
       if (!langPaletteEl) return;
       langPaletteEl.classList.add("hidden");
+      langPaletteEl.setAttribute("aria-hidden", "true");
     }
 
     if (paletteTrigger) paletteTrigger.addEventListener("click", openPalette);
@@ -1359,6 +1397,24 @@ if (typeof document !== "undefined") {
     }
     if (paletteSearchEl) {
       paletteSearchEl.addEventListener("input", (e) => renderPaletteList(e.target.value));
+      paletteSearchEl.addEventListener("keydown", (e) => {
+        if (!paletteListEl) return;
+        const items = Array.from(paletteListEl.querySelectorAll(".palette-item"));
+        if (items.length === 0) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          paletteActiveIndex = (paletteActiveIndex + 1) % items.length;
+          updatePaletteActiveItem();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          paletteActiveIndex = paletteActiveIndex <= 0 ? items.length - 1 : paletteActiveIndex - 1;
+          updatePaletteActiveItem();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          const target = items[paletteActiveIndex >= 0 ? paletteActiveIndex : 0];
+          if (target) target.click();
+        }
+      });
     }
     if (paletteModeSourceBtn && paletteModeTargetBtn) {
       paletteModeSourceBtn.addEventListener("click", () => {
