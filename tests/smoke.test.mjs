@@ -849,3 +849,184 @@ test('DOM wiring for translateSubtitlesDoc surfaces provider warnings and preser
   assert.equal(statusBadge.textContent, 'REJECTED');
   assert.ok(banner.classList.contains('status-error'));
 });
+
+test('validateTranslationQuality accepts CJK, emoji, short translations, brand names, and numbers without false rejection', () => {
+  assert.equal(app.validateTranslationQuality('Hello', '你好', 'en', 'zh-CN', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Good morning', 'おはようございます', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Launch!', '🚀🎉', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('🎉', '🎉', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('iPhone', 'iPhone', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('$99.99', '$99.99', 'en', 'ar', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('No', 'いいえ', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+});
+
+test('Primary REJECT with unavailable fallback preserves #source-text and #target-text across normal, long-text, and VTT subtitles', async () => {
+  // 1. Unit level: Google GTX returns REJECT, MyMemory returns HTTP 500 -> status must be 'rejected', not 'unavailable'
+  const rejectFallbackDown = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) {
+        return { ok: true, status: 200, json: async () => [[['<!DOCTYPE html><html>502</html>', 'Hello']], null, 'en'] };
+      }
+      return { ok: false, status: 500 };
+    }
+  });
+  const unitRes = await rejectFallbackDown.translate({ text: 'Hello world', src: 'en', tgt: 'es' });
+  assert.equal(unitRes.status, 'rejected');
+  assert.equal(unitRes.engine, 'Google GTX');
+  assert.equal(unitRes.quality.outcome, 'REJECT');
+
+  // 2. DOM wiring: normal text, long-text (>5000 chars), and VTT subtitles
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      files: [],
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) elements.get(id).options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: elements.get(id) });
+        }
+      }
+    };
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'media-upload', 'media-upload-btn', 'export-subtitles-btn'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let mode = 'ok';
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url) => {
+      if (mode === 'ok') {
+        const q = new URL(url).searchParams.get('q');
+        return { ok: true, status: 200, json: async () => [[[ `Trad:${q}`, q ]], null, 'en'] };
+      }
+      if (mode === 'long-mymemory-warn') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        const q = new URL(url).searchParams.get('q');
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: `MM:${q}` } }) };
+      }
+      if (mode === 'primary-reject-fallback-down') {
+        if (url.includes('translate.googleapis.com')) {
+          return { ok: true, status: 200, json: async () => [[['[object Object]', 'x']], null, 'en'] };
+        }
+        return { ok: false, status: 503 };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  const srcEl = elements.get('source-text');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+  const statusMsg = elements.get('status-msg');
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+
+  // Seed valid translation
+  mode = 'ok';
+  srcEl.value = 'Valid sentence';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Trad:Valid sentence');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+
+  // Primary REJECT + fallback 503 on normal text -> preserves both #source-text and #target-text
+  mode = 'primary-reject-fallback-down';
+  srcEl.value = 'Should stay in source';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(srcEl.value, 'Should stay in source');
+  assert.equal(tgtEl.value, 'Trad:Valid sentence');
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.ok(banner.classList.contains('status-error'));
+
+  // Long-text (>5000 chars) via MyMemory fallback -> WARN with visible MyMemory warning
+  mode = 'long-mymemory-warn';
+  const longText = Array.from({ length: 140 }, (_, i) => `Sentence ${i + 1} for long document testing.`).join(' ');
+  assert.ok(longText.length > app.LONG_DOC_WARNING_CHARS);
+  srcEl.value = longText;
+  await elements.get('target-lang').dispatch('change');
+  assert.match(tgtEl.value, /^MM:/);
+  assert.equal(providerBadge.textContent, 'PROVIDER: MYMEMORY');
+  assert.equal(statusBadge.textContent, 'WARN · MYMEMORY');
+  assert.ok(banner.classList.contains('status-warn'));
+  assert.match(statusMsg.textContent, /MyMemory/);
+
+  // Long-text (>5000 chars) primary REJECT + fallback down -> preserves #source-text and #target-text
+  const prevLongTarget = tgtEl.value;
+  mode = 'primary-reject-fallback-down';
+  elements.get('target-lang').value = 'de';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(srcEl.value, longText);
+  assert.equal(tgtEl.value, prevLongTarget);
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+
+  // VTT subtitles ACCEPT + subsequent REJECT with fallback down
+  const vttContent = 'WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello VTT\n';
+  const uploadEl = elements.get('media-upload');
+  uploadEl.files = [{ name: 'track.vtt', type: 'text/vtt', text: async () => vttContent }];
+  mode = 'ok';
+  await uploadEl.dispatch('change');
+  assert.match(tgtEl.value, /^WEBVTT\n\n00:00:01\.000 --> 00:00:02\.500\nTrad:Hello VTT\n$/);
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(statusBadge.textContent, 'SUBTITLES READY');
+
+  const prevVttTarget = tgtEl.value;
+  mode = 'primary-reject-fallback-down';
+  elements.get('target-lang').value = 'fr';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, prevVttTarget);
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+});

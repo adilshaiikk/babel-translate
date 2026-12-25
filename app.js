@@ -637,6 +637,7 @@ function validateTranslationQuality(source, translated, sourceLang, targetLang, 
     /^MYMEMORY WARNING:/i.test(tgtText) ||
     /^QUERY LENGTH LIMIT EXCEEDED/i.test(tgtText) ||
     (/^\[object\s+[^\]]+\]$/i.test(tgtText) && !/^\[object\s+[^\]]+\]$/i.test(srcText)) ||
+    (/^(?:\[object\s+[^\]]+\]\s*)+$/i.test(tgtText) && !/^(?:\[object\s+[^\]]+\]\s*)+$/i.test(srcText)) ||
     (/^<!doctype\s+html\b|^<html[\s>]/i.test(tgtText) && !/^<!doctype\s+html\b|^<html[\s>]/i.test(srcText))
   ) {
     return {
@@ -777,16 +778,24 @@ function createTranslator({
           return { aborted: true };
         }
         try {
+          const providerLabel = provider === "google" ? "Google GTX" : "MyMemory";
+          let translatedPiece = "";
           if (provider === "google") {
             const res = await translateChunkGoogle(chunk, src, tgt, controller.signal);
-            outputs.push(preserveChunkBoundaryWhitespace(chunk, res.translated, hasNextChunk));
+            translatedPiece = res.translated;
             if (!detectedLang && res.detectedLang) detectedLang = res.detectedLang;
           } else {
-            const translatedChunk = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
-            outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedChunk, hasNextChunk));
+            translatedPiece = await translateChunkMyMemory(chunk, src, tgt, controller.signal);
           }
+          const chunkQuality = validateTranslationQuality(chunk, translatedPiece, src, tgt, providerLabel);
+          if (chunkQuality.outcome === "REJECT") {
+            const rejectErr = new Error(chunkQuality.reasons.join(" "));
+            rejectErr.rejectedQuality = chunkQuality;
+            throw rejectErr;
+          }
+          outputs.push(preserveChunkBoundaryWhitespace(chunk, translatedPiece, hasNextChunk));
         } catch (chunkErr) {
-          if (outputs.length > 0) {
+          if (outputs.length > 0 && !chunkErr.rejectedQuality) {
             chunkErr.partialText = restoreGlossaryWithReport(outputs.join(""), tokens).text;
             chunkErr.completedChunks = outputs.length;
             chunkErr.totalChunks = chunks.length;
@@ -832,6 +841,9 @@ function createTranslator({
     } catch (googleErr) {
       if ((googleErr && googleErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) {
         return { status: "aborted", aborted: true };
+      }
+      if (!googleRejectedQuality && googleErr && googleErr.rejectedQuality) {
+        googleRejectedQuality = googleErr.rejectedQuality;
       }
 
       if (src === "auto") {
@@ -882,6 +894,16 @@ function createTranslator({
         if ((mmErr && mmErr.name === "AbortError") || requestId !== latestRequestId || controller.signal.aborted) {
           return { status: "aborted", aborted: true };
         }
+        if (mmErr && mmErr.rejectedQuality) {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "MyMemory",
+            quality: mmErr.rejectedQuality,
+            error: mmErr.rejectedQuality.reasons.join(" "),
+            aborted: false
+          };
+        }
         const phraseMatch = offlineFallback(trimmed, src, tgt);
         if (phraseMatch !== null) {
           const phraseText = applyGlossary(phraseMatch, glossary);
@@ -891,6 +913,16 @@ function createTranslator({
             text: phraseText,
             engine: "Offline Phrasebook",
             quality: phraseQuality,
+            aborted: false
+          };
+        }
+        if (googleRejectedQuality) {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "Google GTX",
+            quality: googleRejectedQuality,
+            error: googleRejectedQuality.reasons.join(" "),
             aborted: false
           };
         }
@@ -1139,6 +1171,18 @@ if (typeof document !== "undefined") {
       if (result.status === "phrasebook") {
         targetTextEl.value = result.text;
         setBannerStatus("Provider: Offline Phrasebook (limited vocabulary)", "warn", "PHRASEBOOK", "PROVIDER: OFFLINE PHRASEBOOK");
+        return;
+      }
+
+      if (result.status === "partial") {
+        targetTextEl.value = result.text;
+        const partialEngine = result.engine || "Partial Translation";
+        setBannerStatus(
+          result.error || "Translation partially completed; some chunks failed.",
+          "warn",
+          "PARTIAL",
+          `PROVIDER: ${partialEngine.toUpperCase()}`
+        );
         return;
       }
 
