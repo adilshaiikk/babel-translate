@@ -629,12 +629,12 @@ select {
     gap: 16px;
   }
 
-  .topbar {
+  .nexus-nav {
     flex-wrap: wrap;
     gap: 10px;
   }
 
-  .topbar-actions {
+  .nav-actions {
     width: 100%;
     justify-content: space-between;
   }
@@ -643,17 +643,17 @@ select {
     padding: 14px;
   }
 
-  .panel-header {
+  .panel-bar {
     flex-wrap: wrap;
     gap: 8px;
   }
 
-  .text-input {
+  .editor-textarea {
     min-height: 150px;
     font-size: 0.95rem;
   }
 
-  .panel-footer {
+  .panel-foot {
     flex-wrap: wrap;
     gap: 8px;
   }
@@ -678,4 +678,84 @@ select {
   .btn-swap:hover {
     transform: none;
   }
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* Privacy Notice & Status Banner */
+.privacy-notice {
+  padding: 10px 16px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  border-color: rgba(139, 92, 246, 0.28);
+  line-height: 1.45;
+}
+
+.privacy-notice strong {
+  color: var(--violet);
+}
+
+.status-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  font-size: 0.8rem;
+  border-color: var(--border-glass);
+}
+
+.status-banner.status-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.status-banner.status-error {
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #fecdd3;
+}
+
+.status-banner.status-ok {
+  border-color: rgba(0, 240, 255, 0.35);
+}
+
+.status-banner-label {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  color: var(--cyan);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 240, 255, 0.3);
+}
+
+.status-banner-msg {
+  flex: 1;
+  min-width: 0;
+}
+
+.char-counter.char-warn {
+  color: #fbbf24;
+}
+
+.history-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.glossary-input {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-glass);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  outline: none;
+}
+
+.glossary-input:focus {
+  border-color: var(--cyan);
 }

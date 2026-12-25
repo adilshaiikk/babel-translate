@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] - 2026-12-24
+
+### Fixed (P0)
+- Escaped all HTML-interpolated fields in `renderGlossary()` and `renderHistory()` (`formatGlossaryItemHtml`, `formatHistoryItemHtml`, `escapeHtml`) to prevent stored XSS.
+- Removed duplicate `#media-*` IDs (`media-preview`, `media-file-name`, `media-clear-btn`, `media-player-wrap`) from `#target-pane` in `index.html`.
+- Restored `<option value="auto">Auto-Detect</option>` in `populateLanguages()` with explicit guards on `#swap-btn`, `#mic-btn`, and MyMemory (MyMemory is skipped when `auto` is selected).
+- Verified `data.responseStatus === 200` on MyMemory responses before accepting translated text.
+- Removed invented `"High confidence"` / `"Standard confidence"` / `"Low confidence"` labels and removed `[Offline]` echo output; unavailable translations now show an explicit error/unavailable state in the dedicated status banner.
+- Upgraded glossary preservation to placeholder-based pre-translation masking (`protectWithGlossary`) and post-translation restoration (`restoreGlossary`).
+- Added an explicit third-party API privacy notice (`#privacy-notice`) and dedicated status banner (`#status-banner`).
+
+### Added (P1)
+- Added `AbortController` per-attempt request timeout, bounded retries on transient failures (`429`, `5xx`, network/timeout), and stale-response cancellation (`fetchWithTimeoutAndRetry`, `createTranslator`).
+- Added `>5000`-character warning and sentence/line-aware chunked batching (`chunkText`) for long documents without silent truncation.
+- Added timestamp-preserving `.srt` and `.vtt` subtitle parser (`parseSubtitles`), exporter (`exportSubtitles`), and `#export-subtitles-btn` UI control.
+- Added behavioral unit tests in `tests/smoke.test.mjs`.
+
 ## [1.2.1] - 2026-12-24
 
 ### Fixed
