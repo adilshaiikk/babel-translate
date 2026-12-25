@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -556,4 +557,169 @@ test('validateTranslationQuality rejects empty, whitespace, and malformed respon
   assert.equal(badRes.status, 'rejected');
   assert.equal(badRes.text, '');
   assert.equal(badRes.quality.outcome, 'REJECT');
+
+  // [object Object] is rejected
+  assert.equal(app.validateTranslationQuality('Hello', '[object Object]', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+
+  // Auto-detect resolving to target language should ACCEPT without false-positive identical-text WARN
+  const autoSameTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['Good morning everyone', 'Good morning everyone', null, null]], null, 'en']
+    })
+  });
+  const autoSameRes = await autoSameTranslator.translate({ text: 'Good morning everyone', src: 'auto', tgt: 'en' });
+  assert.equal(autoSameRes.status, 'ok');
+  assert.equal(autoSameRes.quality.outcome, 'ACCEPT');
+
+  // Auto-detect with Google GTX returning a REJECT payload returns rejected (preserving target text in UI)
+  const autoRejectTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => [[['   ', 'Hello', null, null]], null, 'en']
+    })
+  });
+  const autoRejectRes = await autoRejectTranslator.translate({ text: 'Hello', src: 'auto', tgt: 'es' });
+  assert.equal(autoRejectRes.status, 'rejected');
+  assert.equal(autoRejectRes.quality.outcome, 'REJECT');
+});
+
+test('DOM wiring updates #provider-badge, #translation-status, #status-banner, preserves #target-text on REJECT, and resets on clear', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) el.options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let fetchScenario = 'google-ok';
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({
+      children: [],
+      appendChild(n) { this.children.push(n); }
+    }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  // Patch populateLanguages appendChild on frag
+  elements.get('source-lang').appendChild = (frag) => {
+    elements.get('source-lang').options.push(...(frag.children || []));
+  };
+  elements.get('target-lang').appendChild = (frag) => {
+    elements.get('target-lang').options.push(...(frag.children || []));
+  };
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url) => {
+      if (fetchScenario === 'google-ok') {
+        return { ok: true, status: 200, json: async () => [[['Hola mundo', 'Hello world']], null, 'en'] };
+      }
+      if (fetchScenario === 'mymemory-test123') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'Test123' } }) };
+      }
+      if (fetchScenario === 'reject-html') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: '<!DOCTYPE html><html>Bad</html>' } }) };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  const code = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  vm.runInNewContext(code, sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) {
+    fn();
+  }
+
+  const srcEl = elements.get('source-text');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+
+  // 1. ACCEPT via Google GTX
+  fetchScenario = 'google-ok';
+  srcEl.value = 'Hello world';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Hola mundo');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX');
+  assert.equal(statusBadge.textContent, 'GOOGLE GTX');
+  assert.ok(banner.classList.contains('status-ok'));
+
+  // 2. WARN via MyMemory Test123 on non-Latin target
+  elements.get('target-lang').value = 'hi';
+  fetchScenario = 'mymemory-test123';
+  srcEl.value = 'Hello again';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Test123');
+  assert.equal(providerBadge.textContent, 'PROVIDER: MYMEMORY');
+  assert.equal(statusBadge.textContent, 'WARN · MYMEMORY');
+  assert.ok(banner.classList.contains('status-warn'));
+
+  // 3. REJECT preserves prior #target-text value ('Test123')
+  fetchScenario = 'reject-html';
+  srcEl.value = 'Another sentence';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, 'Test123');
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+
+  // 4. Clear button resets #provider-badge and #target-text
+  await elements.get('clear-btn').dispatch('click');
+  assert.equal(tgtEl.value, '');
+  assert.equal(providerBadge.textContent, 'PROVIDER: —');
+  assert.equal(statusBadge.textContent, 'READY');
 });

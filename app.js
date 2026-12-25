@@ -636,6 +636,7 @@ function validateTranslationQuality(source, translated, sourceLang, targetLang, 
     /^[\uFFFD\u0000-\u001F\u007F]+$/u.test(tgtText) ||
     /^MYMEMORY WARNING:/i.test(tgtText) ||
     /^QUERY LENGTH LIMIT EXCEEDED/i.test(tgtText) ||
+    (/^\[object\s+[^\]]+\]$/i.test(tgtText) && !/^\[object\s+[^\]]+\]$/i.test(srcText)) ||
     (/^<!doctype\s+html\b|^<html[\s>]/i.test(tgtText) && !/^<!doctype\s+html\b|^<html[\s>]/i.test(srcText))
   ) {
     return {
@@ -808,11 +809,14 @@ function createTranslator({
       };
     };
 
+    let googleRejectedQuality = null;
     try {
       const gOut = await runProvider("google");
       if (gOut.aborted) return { status: "aborted", aborted: true };
-      const gQuality = validateTranslationQuality(trimmed, gOut.text, src, tgt, "Google GTX");
+      const effectiveSrc = (src === "auto" && gOut.detectedLang) ? gOut.detectedLang : src;
+      const gQuality = validateTranslationQuality(trimmed, gOut.text, effectiveSrc, tgt, "Google GTX");
       if (gQuality.outcome === "REJECT") {
+        googleRejectedQuality = gQuality;
         throw new Error(gQuality.reasons.join(" "));
       }
       return {
@@ -831,6 +835,16 @@ function createTranslator({
       }
 
       if (src === "auto") {
+        if (googleRejectedQuality) {
+          return {
+            status: "rejected",
+            text: "",
+            engine: "Google GTX",
+            quality: googleRejectedQuality,
+            error: googleRejectedQuality.reasons.join(" "),
+            aborted: false
+          };
+        }
         return {
           status: googleErr.partialText ? "partial" : "unavailable",
           text: googleErr.partialText || "",
@@ -1243,7 +1257,7 @@ if (typeof document !== "undefined") {
     const onLangSelectChange = () => {
       clearTimeout(debounceTimer);
       translator.cancel();
-      translateText();
+      return translateText();
     };
     if (sourceLangEl) sourceLangEl.addEventListener("change", onLangSelectChange);
     if (targetLangEl) targetLangEl.addEventListener("change", onLangSelectChange);
@@ -1364,7 +1378,7 @@ if (typeof document !== "undefined") {
         if (targetTextEl) targetTextEl.value = "";
         if (detectedLangEl) detectedLangEl.textContent = "SOURCE";
         updateCharCount();
-        setBannerStatus("Ready.", "ok", "READY");
+        setBannerStatus("Ready.", "ok", "READY", "PROVIDER: —");
         if (latencyBadgeEl) latencyBadgeEl.textContent = "0ms";
       });
     }
