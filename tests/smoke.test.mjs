@@ -463,4 +463,97 @@ test('loadGlossary recovers from [null] and index.html includes CSP meta', () =>
 
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   assert.match(html, /<meta http-equiv="Content-Security-Policy"/i);
+  assert.match(html, /id="provider-badge"/);
+});
+
+test('validateTranslationQuality accepts valid Hindi, Telugu, Japanese, Arabic, Russian, brand names, tech terms, numbers, and short translations', () => {
+  // Hindi, Telugu, Japanese, Arabic, Russian
+  assert.equal(app.validateTranslationQuality('Hello world', 'नमस्ते दुनिया', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'నమస్కారం ప్రపంచం', 'en', 'te', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'こんにちは世界', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'مرحبا بالعالم', 'en', 'ar', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Hello world', 'Привет мир', 'en', 'ru', 'Google GTX').outcome, 'ACCEPT');
+
+  // Valid English brand names & URLs preserved
+  assert.equal(
+    app.validateTranslationQuality('Download Google Chrome at https://google.com', 'https://google.com पर Google Chrome डाउनलोड करें', 'en', 'hi', 'Google GTX').outcome,
+    'ACCEPT'
+  );
+  assert.equal(app.validateTranslationQuality('Apple', 'Apple', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+
+  // Technical terminology preserved
+  assert.equal(
+    app.validateTranslationQuality('Configure JSON API v2.1', 'JSON API v2.1 को कॉन्फ़िगर करें', 'en', 'hi', 'Google GTX').outcome,
+    'ACCEPT'
+  );
+  assert.equal(app.validateTranslationQuality('HTTP 404', 'HTTP 404', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+
+  // Numeric strings
+  assert.equal(app.validateTranslationQuality('12345 67.89 100%', '12345 67.89 100%', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+
+  // Legitimate short translations
+  assert.equal(app.validateTranslationQuality('OK', 'OK', 'en', 'ru', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Yes', 'はい', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('Good morning', 'Good morning', 'en', 'en', 'None').outcome, 'ACCEPT');
+});
+
+test('validateTranslationQuality warns on unchanged prose, non-Latin ASCII-only prose, and MyMemory Test123 incident without auto-rejecting', () => {
+  // Unchanged multi-word prose
+  const unchanged = app.validateTranslationQuality('Good morning everyone', 'Good morning everyone', 'en', 'es', 'Google GTX');
+  assert.equal(unchanged.outcome, 'WARN');
+  assert.ok(unchanged.reasons.some((r) => /identical/i.test(r)));
+
+  // Non-Latin targets receiving ASCII-only prose -> WARN (never REJECT)
+  for (const tgt of ['hi', 'te', 'ja', 'ar', 'ru']) {
+    const res = app.validateTranslationQuality('Good morning everyone', 'good morning everyone', 'en', tgt, 'Google GTX');
+    assert.equal(res.outcome, 'WARN', `Expected WARN for ${tgt} ASCII-only prose`);
+    assert.ok(res.reasons.some((r) => /non-Latin/i.test(r)));
+  }
+
+  // MyMemory Test123 incident -> WARN with visible fallback warning, never REJECT
+  const test123 = app.validateTranslationQuality('Hello world', 'Test123', 'en', 'hi', 'MyMemory');
+  assert.equal(test123.outcome, 'WARN');
+  assert.ok(test123.reasons.some((r) => /MyMemory/i.test(r)));
+});
+
+test('validateTranslationQuality rejects empty, whitespace, and malformed responses, and translator wires quality guard', async () => {
+  assert.equal(app.validateTranslationQuality('Hello', '', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', '   \n\t ', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', null, 'en', 'es', 'Google GTX').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', 'MYMEMORY WARNING: QUOTA EXCEEDED', 'en', 'es', 'MyMemory').outcome, 'REJECT');
+  assert.equal(app.validateTranslationQuality('Hello', '<!DOCTYPE html><html><body>502</body></html>', 'en', 'es', 'Google GTX').outcome, 'REJECT');
+
+  // Translator returns WARN quality metadata on MyMemory Test123 fallback
+  const mmTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ responseStatus: 200, responseData: { translatedText: 'Test123' } })
+      };
+    }
+  });
+  const mmRes = await mmTranslator.translate({ text: 'Hello world', src: 'en', tgt: 'hi' });
+  assert.equal(mmRes.status, 'ok');
+  assert.equal(mmRes.engine, 'MyMemory');
+  assert.equal(mmRes.quality.outcome, 'WARN');
+
+  // Translator rejects malformed MyMemory HTML response instead of returning it as ok
+  const badMmTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async (url) => {
+      if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ responseStatus: 200, responseData: { translatedText: '<!DOCTYPE html><html>Error</html>' } })
+      };
+    }
+  });
+  const badRes = await badMmTranslator.translate({ text: 'Hello world', src: 'en', tgt: 'hi' });
+  assert.equal(badRes.status, 'rejected');
+  assert.equal(badRes.text, '');
+  assert.equal(badRes.quality.outcome, 'REJECT');
 });

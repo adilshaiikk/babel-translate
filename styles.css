@@ -297,6 +297,13 @@ select {
   border-radius: 999px;
 }
 
+.pane-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .pane-badge-violet {
   color: var(--violet);
   background: rgba(139, 92, 246, 0.1);
