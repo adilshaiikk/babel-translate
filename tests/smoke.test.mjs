@@ -856,6 +856,8 @@ test('validateTranslationQuality accepts CJK, emoji, short translations, brand n
   assert.equal(app.validateTranslationQuality('Launch!', '🚀🎉', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
   assert.equal(app.validateTranslationQuality('🎉', '🎉', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
   assert.equal(app.validateTranslationQuality('iPhone', 'iPhone', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('iPhone 15 Pro', 'iPhone 15 Pro', 'en', 'hi', 'Google GTX').outcome, 'ACCEPT');
+  assert.equal(app.validateTranslationQuality('API v2', 'API v2', 'en', 'es', 'Google GTX').outcome, 'ACCEPT');
   assert.equal(app.validateTranslationQuality('$99.99', '$99.99', 'en', 'ar', 'Google GTX').outcome, 'ACCEPT');
   assert.equal(app.validateTranslationQuality('No', 'いいえ', 'en', 'ja', 'Google GTX').outcome, 'ACCEPT');
 });
@@ -1029,4 +1031,123 @@ test('Primary REJECT with unavailable fallback preserves #source-text and #targe
   assert.equal(tgtEl.value, prevVttTarget);
   assert.equal(statusBadge.textContent, 'REJECTED');
   assert.ok(banner.classList.contains('status-error'));
+});
+
+test('DOM wiring surfaces PARTIAL status for chunked failures, warns on partial subtitle cues, and catches malformed subtitle files', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      files: [],
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) elements.get(id).options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: elements.get(id) });
+        }
+      }
+    };
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'media-upload', 'media-upload-btn', 'export-subtitles-btn'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let chunkCall = 0;
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async () => {
+      chunkCall++;
+      if (chunkCall === 1) {
+        return { ok: true, status: 200, json: async () => [[['Part1 ', 'Part1 ']], null, 'en'] };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  const srcEl = elements.get('source-text');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+  const statusMsg = elements.get('status-msg');
+
+  // 1. translateText() partial chunked result under auto-detect
+  elements.get('source-lang').value = 'auto';
+  elements.get('target-lang').value = 'es';
+  srcEl.value = 'A'.repeat(1900) + ' ' + 'B'.repeat(100);
+  await elements.get('target-lang').dispatch('change');
+  assert.match(tgtEl.value, /Part1/);
+  assert.equal(statusBadge.textContent, 'PARTIAL');
+  assert.equal(providerBadge.textContent, 'PROVIDER: GOOGLE GTX (PARTIAL)');
+  assert.ok(banner.classList.contains('status-warn'));
+
+  // 2. translateSubtitlesDoc() surfaces WARN · SUBTITLES when a long cue returns partial
+  chunkCall = 0;
+  const uploadEl = elements.get('media-upload');
+  const longCue = 'C'.repeat(1900) + ' ' + 'D'.repeat(100);
+  uploadEl.files = [{
+    name: 'long.srt',
+    type: 'text/plain',
+    text: async () => `1\n00:00:01,000 --> 00:00:05,000\n${longCue}\n`
+  }];
+  await uploadEl.dispatch('change');
+  assert.equal(statusBadge.textContent, 'WARN · SUBTITLES');
+  assert.ok(banner.classList.contains('status-warn'));
+  assert.match(statusMsg.textContent, /Warning:/);
+
+  // 3. handleMediaFile() catches 0-cue subtitle parse error and updates #status-banner
+  uploadEl.files = [{
+    name: 'broken.srt',
+    type: 'text/plain',
+    text: async () => 'NOT A SUBTITLE FILE'
+  }];
+  await uploadEl.dispatch('change');
+  assert.equal(statusBadge.textContent, 'INVALID SUBTITLES');
+  assert.ok(banner.classList.contains('status-error'));
+  assert.match(statusMsg.textContent, /No valid subtitle cues/);
 });

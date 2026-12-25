@@ -656,7 +656,7 @@ function validateTranslationQuality(source, translated, sourceLang, targetLang, 
   const tgtBase = tgtLang.split(/[-_]/)[0];
 
   if (srcLang && tgtLang && srcLang !== tgtLang && srcText && tgtText === srcText) {
-    if (countNonNumericNonUrlWords(srcText) >= 2) {
+    if (countNonNumericNonUrlWords(srcText) >= 2 && !isPurelyBrandNumberUrlOrTechTokens(srcText)) {
       reasons.push("Output is identical to source text despite differing source and target languages.");
     }
   }
@@ -1091,6 +1091,9 @@ if (typeof document !== "undefined") {
           return;
         }
         if (res.engine) enginesUsed.add(res.engine);
+        if (res.status === "partial") {
+          cueWarnings.add(res.error || `Subtitle cue ${i + 1} was only partially translated.`);
+        }
         if (res.quality && res.quality.outcome === "WARN") {
           res.quality.reasons.forEach((r) => cueWarnings.add(r));
         }
@@ -1498,7 +1501,12 @@ if (typeof document !== "undefined") {
 
       if (ext === "srt" || ext === "vtt") {
         const raw = await file.text();
-        activeSubtitleDoc = parseSubtitles(raw, ext);
+        try {
+          activeSubtitleDoc = parseSubtitles(raw, ext);
+        } catch (err) {
+          setBannerStatus(err && err.message ? err.message : "Invalid subtitle file.", "error", "INVALID SUBTITLES");
+          return;
+        }
         activeSubtitleFileName = name;
         if (exportSubtitlesBtn) exportSubtitlesBtn.classList.remove("hidden");
         if (sourceTextEl) {
