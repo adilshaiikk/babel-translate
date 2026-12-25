@@ -1484,7 +1484,7 @@ if (typeof document !== "undefined") {
       mediaUploadBtn.addEventListener("click", () => mediaUploadEl.click());
       mediaUploadEl.addEventListener("change", (e) => {
         const file = e.target.files && e.target.files[0];
-        if (file) handleMediaFile(file);
+        if (file) return handleMediaFile(file);
       });
     }
 

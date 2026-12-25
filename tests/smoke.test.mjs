@@ -723,3 +723,129 @@ test('DOM wiring updates #provider-badge, #translation-status, #status-banner, p
   assert.equal(providerBadge.textContent, 'PROVIDER: —');
   assert.equal(statusBadge.textContent, 'READY');
 });
+
+test('DOM wiring for translateSubtitlesDoc surfaces provider warnings and preserves #target-text on cue REJECT', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      files: [],
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      appendChild: (node) => {
+        if (node && node.value !== undefined) el.options.push(node);
+      },
+      dispatch: async (ev) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: el });
+        }
+      }
+    };
+    return el;
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'clear-btn', 'char-count', 'status-banner', 'status-msg',
+    'provider-badge', 'translation-status', 'latency-badge',
+    'media-upload', 'media-upload-btn', 'export-subtitles-btn'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  let fetchScenario = 'sub-warn';
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({
+      children: [],
+      appendChild(n) { this.children.push(n); }
+    }),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => {
+    elements.get('source-lang').options.push(...(frag.children || []));
+  };
+  elements.get('target-lang').appendChild = (frag) => {
+    elements.get('target-lang').options.push(...(frag.children || []));
+  };
+
+  const sandbox = {
+    document: mockDocument,
+    window: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url) => {
+      if (fetchScenario === 'sub-warn') {
+        if (url.includes('translate.googleapis.com')) return { ok: false, status: 500 };
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'Test123' } }) };
+      }
+      if (fetchScenario === 'sub-reject') {
+        if (url.includes('translate.googleapis.com')) {
+          return { ok: true, status: 200, json: async () => [[['<!DOCTYPE html><html>Bad</html>', 'Hello']], null, 'en'] };
+        }
+        return { ok: true, status: 200, json: async () => ({ responseStatus: 200, responseData: { translatedText: 'MYMEMORY WARNING: QUOTA EXCEEDED' } }) };
+      }
+      return { ok: false, status: 500 };
+    }
+  };
+
+  const code = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  vm.runInNewContext(code, sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) {
+    fn();
+  }
+
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'hi';
+
+  const srtContent = '1\n00:00:01,000 --> 00:00:02,000\nHello world\n';
+  const uploadEl = elements.get('media-upload');
+  uploadEl.files = [{
+    name: 'sample.srt',
+    type: 'text/plain',
+    text: async () => srtContent
+  }];
+
+  fetchScenario = 'sub-warn';
+  await uploadEl.dispatch('change');
+  const tgtEl = elements.get('target-text');
+  const providerBadge = elements.get('provider-badge');
+  const statusBadge = elements.get('translation-status');
+  const banner = elements.get('status-banner');
+
+  assert.match(tgtEl.value, /Test123/);
+  assert.equal(providerBadge.textContent, 'PROVIDER: MYMEMORY');
+  assert.equal(statusBadge.textContent, 'WARN · SUBTITLES');
+  assert.ok(banner.classList.contains('status-warn'));
+
+  // Subsequent REJECT on subtitle re-translation preserves previous #target-text
+  const prevTarget = tgtEl.value;
+  elements.get('target-lang').value = 'es';
+  fetchScenario = 'sub-reject';
+  await elements.get('target-lang').dispatch('change');
+  assert.equal(tgtEl.value, prevTarget);
+  assert.equal(statusBadge.textContent, 'REJECTED');
+  assert.ok(banner.classList.contains('status-error'));
+});
