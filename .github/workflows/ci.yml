@@ -18,3 +18,5 @@ jobs:
         run: node --check app.js
       - name: Run smoke tests
         run: node --test tests/smoke.test.mjs
+      - name: Run documentation tests
+        run: node --test tests/docs.test.mjs
