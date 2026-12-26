@@ -35,7 +35,7 @@ function getMarkdownFiles() {
 }
 
 function stripFencedCodeBlocks(markdown) {
-  return markdown.replace(/```[\s\S]*?```/g, "");
+  return markdown.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, "");
 }
 
 test("All required documentation files exist", () => {
@@ -125,4 +125,36 @@ test("All JSON code examples in documentation are valid JSON", () => {
   }
 
   assert.ok(checkedCount >= 2, `Expected at least 2 JSON examples across docs, found ${checkedCount}`);
+});
+
+test("Navigation links in README.md and docs/README.md cover all required docs", () => {
+  const linkRe = /(?<!!)\[[^\]]+\]\(([^)]+)\)/g;
+
+  function collectInternalTargets(filePath) {
+    const content = stripFencedCodeBlocks(fs.readFileSync(filePath, "utf8"));
+    const dir = path.dirname(filePath);
+    const targets = new Set();
+    for (const match of content.matchAll(linkRe)) {
+      const rawTarget = match[1].trim();
+      if (!rawTarget || rawTarget.startsWith("http://") || rawTarget.startsWith("https://") || rawTarget.startsWith("mailto:") || rawTarget.startsWith("#")) {
+        continue;
+      }
+      const [targetPath] = rawTarget.split("#");
+      const resolved = path.resolve(dir, targetPath);
+      targets.add(path.relative(root, resolved).replace(/\\/g, "/"));
+    }
+    return targets;
+  }
+
+  const readmeTargets = collectInternalTargets(path.join(root, "README.md"));
+  for (const reqDoc of REQUIRED_DOCS) {
+    if (reqDoc === "README.md") continue;
+    assert.ok(readmeTargets.has(reqDoc), `README.md navigation must link to ${reqDoc}`);
+  }
+
+  const docsIndexTargets = collectInternalTargets(path.join(root, "docs/README.md"));
+  for (const reqDoc of REQUIRED_DOCS) {
+    if (reqDoc === "docs/README.md") continue;
+    assert.ok(docsIndexTargets.has(reqDoc), `docs/README.md navigation must link to ${reqDoc}`);
+  }
 });

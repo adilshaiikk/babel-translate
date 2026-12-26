@@ -39,6 +39,7 @@ GitHub Actions runs on every `push` and `pull_request` targeting `master` or `ma
 2. **Automated Tests:**
    ```bash
    node --test tests/smoke.test.mjs
+   node --test tests/docs.test.mjs
    ```
 
 To run all test files locally (including documentation QA checks in `tests/docs.test.mjs`):
