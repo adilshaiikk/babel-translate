@@ -237,9 +237,9 @@ At **₹0/month**, Supabase Free does not guarantee automated point-in-time reco
 
 ## 12. Email Configuration (SMTP Limits & Gated Registration)
 
-- **Supabase Free Built-In SMTP Limit:** Strictly rate-limited (~**2–4 emails/hour**) and suitable only for development/testing. Exceeding it returns HTTP `429`.
+- **Supabase Free Built-In SMTP Limit:** Strictly rate-limited (**2 emails/hour, org members only**) and suitable only for development/testing. Exceeding it returns HTTP `429`.
 - **Client Handling:** `signUp()`, `resetPasswordForEmail()`, and `resendConfirmation()` detect HTTP `429` and throw a retryable error (`err.status = 429`, `err.retryable = true`) telling the user to wait.
-- **Launch Gate:** Keep public registration **gated / closed** (or invite-only) until a custom zero-cost SMTP provider is configured and verified with SPF, DKIM, and DMARC records (e.g., **Brevo Free** — up to 300 emails/day, or equivalent free tier with verified sender).
+- **Launch Gate:** Keep public registration **gated / closed** (or invite-only) until a custom zero-cost SMTP provider is configured with an **owned custom domain** and verified SPF, DKIM, and DMARC records (e.g., **Brevo Free** — up to 300 emails/day, or **Resend Free** — 3,000/month, 100/day; sending from `@gmail.com` fails DMARC alignment). Without a custom domain, **Gmail App Password SMTP** (500/day) is closed-beta only.
 - Never store SMTP API keys or App Passwords in GitHub Pages or frontend files.
 
 ---
@@ -290,7 +290,7 @@ node --test tests/*.test.mjs
 | Header button shows **`Local Mode`** | `window.__NVM_IDENTITY_CONFIG__` and `<meta name="nvm-supabase-*">` are absent or empty | Expected until prod activation; otherwise check script load order (`config.js` before `identityClient.js`) |
 | Browser console blocks inline config script | CSP `script-src 'self'` blocks inline `<script>` tags | Move config to external same-origin `config.js` or `<meta>` tags |
 | OAuth returns to page still signed out | Redirect URL mismatch or missing `sessionStorage` PKCE verifier | Confirm exact `https://adilshaiikk.github.io/babel-translate/` in Supabase Redirect URLs and stay in the same tab |
-| `Email rate limit exceeded` (`429`) | Supabase built-in SMTP quota hit (2–4/hour) | Wait before retrying; configure custom SMTP (e.g., Brevo Free) before opening public signup |
+| `Email rate limit exceeded` (`429`) | Supabase built-in SMTP quota hit (2/hour, org members only) | Wait before retrying; configure custom SMTP (Brevo/Resend Free with a custom domain) before opening public signup |
 | `Avatar upload failed` / SVG rejected | File is SVG, spoofed MIME, empty, or > `2 MiB` | Upload a valid PNG, JPEG, or WebP image ≤ 2 MiB |
 | `Migration failed. Local data preserved.` | Unchecked consent, RLS/RPC error, or network outage | Ensure consent checkbox is checked, verify connectivity, and click `Retry Migration` |
 | `Cloud profile could not be fetched` during export | Session expired or Supabase temporarily unreachable | Local glossary/history export still succeeded; sign in again or retry later for cloud profile fields |
