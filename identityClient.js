@@ -584,6 +584,45 @@
       return { ok: true };
     }
 
+    async function updatePassword(newPassword) {
+      assertConfigured();
+      const res = await apiFetch(
+        "/auth/v1/user",
+        {
+          method: "PUT",
+          body: JSON.stringify({ password: String(newPassword || "") })
+        },
+        { auth: true }
+      );
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && (data.msg || data.message)) || `Password update failed (${res.status})`);
+      }
+      if (currentSession && data) {
+        saveSession({ ...currentSession, user: data }, rememberMeState);
+      }
+      return data;
+    }
+
+    async function updateEmail(newEmail, { emailRedirectTo } = {}) {
+      assertConfigured();
+      const body = { email: String(newEmail || "").trim() };
+      if (emailRedirectTo) body.email_redirect_to = emailRedirectTo;
+      const res = await apiFetch(
+        "/auth/v1/user",
+        {
+          method: "PUT",
+          body: JSON.stringify(body)
+        },
+        { auth: true }
+      );
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && (data.msg || data.message)) || `Email update failed (${res.status})`);
+      }
+      return data;
+    }
+
     async function resendConfirmation(email, { emailRedirectTo } = {}) {
       assertConfigured();
       const body = { type: "signup", email: String(email || "").trim() };
@@ -603,6 +642,45 @@
         throw new Error((payload && (payload.msg || payload.message)) || `Resend failed (${res.status})`);
       }
       return { ok: true };
+    }
+
+    async function updatePassword(newPassword) {
+      assertConfigured();
+      const res = await apiFetch(
+        "/auth/v1/user",
+        {
+          method: "PUT",
+          body: JSON.stringify({ password: String(newPassword || "") })
+        },
+        { auth: true }
+      );
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && (data.msg || data.message)) || `Password update failed (${res.status})`);
+      }
+      if (currentSession && data) {
+        saveSession({ ...currentSession, user: data }, rememberMeState);
+      }
+      return data;
+    }
+
+    async function updateEmail(newEmail, { emailRedirectTo } = {}) {
+      assertConfigured();
+      const body = { email: String(newEmail || "").trim() };
+      if (emailRedirectTo) body.email_redirect_to = emailRedirectTo;
+      const res = await apiFetch(
+        "/auth/v1/user",
+        {
+          method: "PUT",
+          body: JSON.stringify(body)
+        },
+        { auth: true }
+      );
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && (data.msg || data.message)) || `Email update failed (${res.status})`);
+      }
+      return data;
     }
 
     async function signOut(scope = "local") {
@@ -989,6 +1067,8 @@
       signInWithPassword,
       resetPasswordForEmail,
       resendConfirmation,
+      updatePassword,
+      updateEmail,
       signOut,
       getProfile,
       upsertProfile,

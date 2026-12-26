@@ -1870,6 +1870,14 @@ if (typeof document !== "undefined") {
     const migrationStatusEl = document.getElementById("migration-status");
     const logoutLocalBtn = document.getElementById("logout-local-btn");
     const logoutGlobalBtn = document.getElementById("logout-global-btn");
+    const resendConfirmBtn = document.getElementById("resend-confirm-btn");
+    const profileAvatarRemoveBtn = document.getElementById("profile-avatar-remove-btn");
+    const accountNewPasswordEl = document.getElementById("account-new-password");
+    const accountUpdatePasswordBtn = document.getElementById("account-update-password-btn");
+    const accountNewEmailEl = document.getElementById("account-new-email");
+    const accountUpdateEmailBtn = document.getElementById("account-update-email-btn");
+    const accountExportBtn = document.getElementById("account-export-btn");
+    const accountDeleteBtn = document.getElementById("account-delete-btn");
 
     function setAccountStatus(msg = "", isError = false) {
       if (!accountStatusMsg) return;
@@ -1995,6 +2003,7 @@ if (typeof document !== "undefined") {
           if (profileDisplayNameEl) profileDisplayNameEl.value = profile.display_name || "";
           if (profileBioEl) profileBioEl.value = profile.bio || "";
           currentAvatarPath = profile.avatar_url || null;
+          if (profileAvatarRemoveBtn) profileAvatarRemoveBtn.classList.toggle("hidden", !currentAvatarPath);
           if (currentAvatarPath) {
             try {
               const signedUrl = await identity.createAvatarSignedUrl(currentAvatarPath);
@@ -2244,6 +2253,112 @@ if (typeof document !== "undefined") {
         await identity.signOut("global");
         setAccountStatus("Signed out from all devices.");
         renderAccountUi();
+      });
+    }
+
+    if (resendConfirmBtn) {
+      resendConfirmBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        const email = registerEmailEl ? registerEmailEl.value.trim() : "";
+        if (!email) { setAccountStatus("Enter your email address first.", true); return; }
+        setAccountStatus("Resending confirmation email...");
+        try {
+          await identity.resendConfirmation(email);
+          setAccountStatus("Confirmation email resent.");
+        } catch (err) {
+          setAccountStatus(err.message || "Could not resend confirmation.", true);
+        }
+      });
+    }
+
+    if (profileAvatarRemoveBtn) {
+      profileAvatarRemoveBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        setAccountStatus("Removing avatar...");
+        try {
+          await identity.deleteAvatar(currentAvatarPath || "");
+          currentAvatarPath = null;
+          updateAvatarImages("", profileDisplayNameEl ? profileDisplayNameEl.value : "U");
+          profileAvatarRemoveBtn.classList.add("hidden");
+          setAccountStatus("Avatar removed.");
+        } catch (err) {
+          setAccountStatus(err.message || "Failed to remove avatar.", true);
+        }
+      });
+    }
+
+    if (accountUpdatePasswordBtn) {
+      accountUpdatePasswordBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        const pwd = accountNewPasswordEl ? accountNewPasswordEl.value : "";
+        if (!pwd || pwd.length < 6) { setAccountStatus("Password must be at least 6 characters.", true); return; }
+        setAccountStatus("Updating password...");
+        try {
+          await identity.updatePassword(pwd);
+          if (accountNewPasswordEl) accountNewPasswordEl.value = "";
+          setAccountStatus("Password updated.");
+        } catch (err) {
+          setAccountStatus(err.message || "Password update failed.", true);
+        }
+      });
+    }
+
+    if (accountUpdateEmailBtn) {
+      accountUpdateEmailBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        const em = accountNewEmailEl ? accountNewEmailEl.value.trim() : "";
+        if (!em || !em.includes("@")) { setAccountStatus("Enter a valid email address.", true); return; }
+        setAccountStatus("Updating email...");
+        try {
+          await identity.updateEmail(em);
+          if (accountNewEmailEl) accountNewEmailEl.value = "";
+          setAccountStatus("Email change requested. Confirm via your new inbox.");
+        } catch (err) {
+          setAccountStatus(err.message || "Email update failed.", true);
+        }
+      });
+    }
+
+    if (accountExportBtn) {
+      accountExportBtn.addEventListener("click", async () => {
+        const user = identity ? identity.getUser() : null;
+        const payload = {
+          exportedAt: new Date().toISOString(),
+          product: "babel-translate",
+          user: user ? { id: user.id, email: user.email } : null,
+          profile: identity ? await identity.getProfile().catch(() => null) : null,
+          historyEnabled,
+          glossary: loadGlossary(),
+          history: getHistory()
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "babel-translate-account-export.json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setAccountStatus("Account data exported as JSON.");
+      });
+    }
+
+    if (accountDeleteBtn) {
+      accountDeleteBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        if (!window.confirm("Permanently delete your account, profile, avatar, and all cloud data across all three NVM products? Local browser data is unaffected, and external backups may retain deleted records until rotated.")) {
+          return;
+        }
+        setAccountStatus("Deleting account...");
+        try {
+          await identity.deleteAccount();
+          currentAvatarPath = null;
+          setAccountStatus("Account permanently deleted.");
+          renderAccountUi();
+        } catch (err) {
+          setAccountStatus(err.message || "Account deletion failed. You can retry.", true);
+        }
       });
     }
 
