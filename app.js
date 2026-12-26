@@ -1866,6 +1866,7 @@ if (typeof document !== "undefined") {
     const historyEnabledToggle = document.getElementById("history-enabled-toggle");
     const accountMigrationSection = document.getElementById("account-migration-section");
     const migrationPreviewText = document.getElementById("migration-preview-text");
+    const migrateConsentCheckbox = document.getElementById("migrate-consent-checkbox");
     const migrateStartBtn = document.getElementById("migrate-start-btn");
     const migrationStatusEl = document.getElementById("migration-status");
     const logoutLocalBtn = document.getElementById("logout-local-btn");
@@ -1949,7 +1950,13 @@ if (typeof document !== "undefined") {
         accountMigrationSection.classList.add("hidden");
         return;
       }
-      migrationPreviewText.textContent = `Found ${localGlossary.length} glossary term(s) and ${localHistory.length} translation history item(s) stored locally on this device.`;
+      const historyNote = historyEnabled
+        ? `${localHistory.length} translation history item(s)`
+        : "0 translation history items (history saving is disabled)";
+      migrationPreviewText.textContent = `Found ${localGlossary.length} glossary term(s) and ${historyNote} eligible for cloud migration.`;
+      if (migrateStartBtn && migrateConsentCheckbox) {
+        migrateStartBtn.disabled = !migrateConsentCheckbox.checked;
+      }
       accountMigrationSection.classList.remove("hidden");
     }
 
@@ -2128,8 +2135,10 @@ if (typeof document !== "undefined") {
             rememberMe: Boolean(registerRememberMeEl && registerRememberMeEl.checked)
           });
           if (result.confirmationRequired) {
+            if (resendConfirmBtn) resendConfirmBtn.classList.remove("hidden");
             setAccountStatus("Account created! Check your email to confirm before signing in.");
           } else {
+            if (resendConfirmBtn) resendConfirmBtn.classList.add("hidden");
             setAccountStatus("Account created and signed in.");
             await syncCloudState();
           }
@@ -2210,11 +2219,23 @@ if (typeof document !== "undefined") {
       });
     }
 
+    if (migrateConsentCheckbox) {
+      migrateConsentCheckbox.addEventListener("change", () => {
+        if (migrateStartBtn) {
+          migrateStartBtn.disabled = !migrateConsentCheckbox.checked;
+        }
+      });
+    }
+
     if (migrateStartBtn) {
       migrateStartBtn.addEventListener("click", async () => {
         if (!identity || !identity.getSession()) return;
+        if (migrateConsentCheckbox && !migrateConsentCheckbox.checked) {
+          if (migrationStatusEl) migrationStatusEl.textContent = "Please confirm consent before migrating local data.";
+          return;
+        }
         const localGlossary = loadGlossary();
-        const localHistory = getHistory();
+        const localHistory = historyEnabled ? getHistory() : [];
         migrateStartBtn.disabled = true;
         if (migrationStatusEl) migrationStatusEl.textContent = "Migrating local data to cloud...";
         try {
@@ -2227,13 +2248,17 @@ if (typeof document !== "undefined") {
           } catch {
             // Ignore storage errors
           }
-          if (migrationStatusEl) migrationStatusEl.textContent = "Migration verified and complete.";
+          if (migrationStatusEl) {
+            migrationStatusEl.textContent = historyEnabled
+              ? "Migration verified and complete."
+              : "Glossary migration verified and complete (history skipped because history saving is disabled).";
+          }
           await syncCloudState();
         } catch (err) {
           if (migrationStatusEl) migrationStatusEl.textContent = `${err.message || "Migration failed."} Local data preserved.`;
           migrateStartBtn.textContent = "Retry Migration";
         } finally {
-          migrateStartBtn.disabled = false;
+          migrateStartBtn.disabled = Boolean(migrateConsentCheckbox && !migrateConsentCheckbox.checked);
         }
       });
     }
@@ -2321,26 +2346,45 @@ if (typeof document !== "undefined") {
 
     if (accountExportBtn) {
       accountExportBtn.addEventListener("click", async () => {
-        const user = identity ? identity.getUser() : null;
-        const payload = {
-          exportedAt: new Date().toISOString(),
-          product: "babel-translate",
-          user: user ? { id: user.id, email: user.email } : null,
-          profile: identity ? await identity.getProfile().catch(() => null) : null,
-          historyEnabled,
-          glossary: loadGlossary(),
-          history: getHistory()
-        };
-        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "babel-translate-account-export.json";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        setAccountStatus("Account data exported as JSON.");
+        try {
+          const user = identity ? identity.getUser() : null;
+          let profile = null;
+          let profileExportWarning = null;
+          if (identity && identity.getSession()) {
+            try {
+              profile = await identity.getProfile();
+            } catch (err) {
+              profileExportWarning = err && err.message ? err.message : "Could not load cloud profile.";
+            }
+          }
+          const payload = {
+            exportedAt: new Date().toISOString(),
+            product: "babel-translate",
+            user: user ? { id: user.id, email: user.email } : null,
+            profile,
+            ...(profileExportWarning ? { profileWarning: profileExportWarning } : {}),
+            historyEnabled,
+            glossary: loadGlossary(),
+            history: getHistory()
+          };
+          const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "babel-translate-account-export.json";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setAccountStatus(
+            profileExportWarning
+              ? `Local data exported, but cloud profile could not be fetched (${profileExportWarning}).`
+              : "Account data exported as JSON.",
+            Boolean(profileExportWarning)
+          );
+        } catch (err) {
+          setAccountStatus((err && err.message) || "Failed to export account data.", true);
+        }
       });
     }
 
