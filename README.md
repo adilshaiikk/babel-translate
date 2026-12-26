@@ -97,6 +97,7 @@ Full documentation lives in [`docs/`](docs/README.md):
 - [Voice Features](docs/voice-features.md) — `SpeechRecognition`, `speechSynthesis`, permissions, and testing caveats
 - [Architecture](docs/architecture.md) — Static module layout, CSP policy, state, and DOM wiring
 - [Deployment](docs/deployment.md) — Local hosting, GitHub Pages, and CI checks
+- [Phase 4 Production Readiness](docs/phase4-production-readiness.md) — Unified Identity, CSP/GitHub Pages setup, schema, security, privacy, migration, export, deletion, backup/DR, SMTP limits, and operational runbook
 - [Troubleshooting](docs/troubleshooting.md) — Common provider, subtitle, glossary, and voice issues
 
 ---
