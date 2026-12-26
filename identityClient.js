@@ -611,18 +611,20 @@
       const res = await apiFetch(`/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=*`, { method: "GET" }, { auth: true });
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error((data && data.message) || `Failed to load profile (${res.status})`);
-      return Array.isArray(data) ? (data[0] || null) : data;
+      const row = Array.isArray(data) ? (data[0] || null) : data;
+      return row ? { ...row, avatar_url: row.avatar_path || row.avatar_url || null } : null;
     }
 
     async function upsertProfile(profile) {
       const uid = (profile && profile.id) || (currentSession && currentSession.user && currentSession.user.id);
       if (!uid) throw new Error("User ID is required to save profile.");
+      const avatarPath = profile.avatar_path || profile.avatar_url || null;
       const payload = {
         id: uid,
         username: String(profile.username || "").trim() || null,
         display_name: String(profile.display_name || "").trim() || null,
         bio: String(profile.bio || "").trim() || null,
-        avatar_url: profile.avatar_url ? String(profile.avatar_url) : null,
+        avatar_path: avatarPath ? String(avatarPath) : null,
         updated_at: new Date().toISOString()
       };
       const res = await apiFetch(
@@ -636,7 +638,8 @@
       );
       const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error((data && data.message) || `Failed to save profile (${res.status})`);
-      return Array.isArray(data) ? (data[0] || payload) : data;
+      const row = Array.isArray(data) ? (data[0] || payload) : data;
+      return row ? { ...row, avatar_url: row.avatar_path || row.avatar_url || null } : row;
     }
 
     async function getPreferences(userId) {
@@ -733,7 +736,7 @@
       const uid = userId || (currentSession && currentSession.user && currentSession.user.id);
       if (!uid) return [];
       const res = await apiFetch(
-        `/rest/v1/babel_glossary_terms?user_id=eq.${encodeURIComponent(uid)}&order=updated_at.desc&select=*`,
+        `/rest/v1/babel_glossary_terms?user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&select=*`,
         { method: "GET" },
         { auth: true }
       );
@@ -750,8 +753,7 @@
         .map((t) => ({
           user_id: uid,
           source_term: String(t.source || t.source_term).trim(),
-          target_term: String(t.target || t.target_term || t.source || t.source_term).trim(),
-          updated_at: new Date().toISOString()
+          target_term: String(t.target || t.target_term || t.source || t.source_term).trim()
         }));
       if (!rows.length) return [];
       const res = await apiFetch(
@@ -806,7 +808,7 @@
         source_lang: String(entry.src || entry.source_lang || "auto"),
         target_lang: String(entry.tgt || entry.target_lang || "es"),
         source_text: String(entry.source || entry.source_text || ""),
-        target_text: String(entry.target || entry.target_text || ""),
+        translated_text: String(entry.target || entry.translated_text || entry.target_text || ""),
         engine: String(entry.engine || "unknown"),
         created_at: entry.ts ? new Date(entry.ts).toISOString() : new Date().toISOString()
       };
@@ -838,17 +840,23 @@
       }
     }
 
-    async function migrateLocalBatch({ glossary = [], history = [] } = {}) {
+    async function migrateLocalBatch({ glossary = [], history = [], fingerprint = "" } = {}) {
       const uid = currentSession && currentSession.user && currentSession.user.id;
       if (!uid) throw new Error("Sign in required to migrate local data.");
+      const fp = String(
+        fingerprint || `babel-${glossary.length}-${history.length}-${Date.now()}`
+      ).slice(0, 128);
       const res = await apiFetch(
         "/rest/v1/rpc/migrate_local_batch",
         {
           method: "POST",
           body: JSON.stringify({
-            p_app: "babel-translate",
-            p_glossary: Array.isArray(glossary) ? glossary : [],
-            p_history: Array.isArray(history) ? history : []
+            p_product: "babel-translate",
+            p_fingerprint: fp,
+            p_payload: {
+              glossary: Array.isArray(glossary) ? glossary : [],
+              history: Array.isArray(history) ? history : []
+            }
           })
         },
         { auth: true }
