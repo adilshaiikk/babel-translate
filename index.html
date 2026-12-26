@@ -310,6 +310,7 @@
               <span>Keep me signed in on this device</span>
             </label>
             <button type="submit" id="register-submit-btn" class="btn-primary">Create Account</button>
+            <button type="button" id="resend-confirm-btn" class="btn-ghost btn-sm hidden">Resend Confirmation Email</button>
           </form>
 
           <form id="auth-reset-form" class="account-form hidden">
@@ -329,6 +330,7 @@
             <div class="profile-avatar-controls">
               <label for="profile-avatar-input" class="field-label">Avatar (PNG, JPEG, WebP · max 2 MiB)</label>
               <input type="file" id="profile-avatar-input" accept="image/png,image/jpeg,image/webp" class="account-file-input" />
+              <button type="button" id="profile-avatar-remove-btn" class="btn-ghost btn-sm hidden">Remove Avatar</button>
             </div>
           </div>
 
@@ -342,6 +344,19 @@
             <button type="submit" id="profile-save-btn" class="btn-primary">Save Profile</button>
           </form>
 
+          <div class="account-form">
+            <label class="field-label" for="account-new-password">New Password (optional)</label>
+            <div class="logout-row">
+              <input type="password" id="account-new-password" class="account-input" minlength="6" placeholder="Minimum 6 characters" />
+              <button type="button" id="account-update-password-btn" class="btn-ghost btn-sm">Update Password</button>
+            </div>
+            <label class="field-label" for="account-new-email">New Email (optional)</label>
+            <div class="logout-row">
+              <input type="email" id="account-new-email" class="account-input" placeholder="new-email@example.com" />
+              <button type="button" id="account-update-email-btn" class="btn-ghost btn-sm">Update Email</button>
+            </div>
+          </div>
+
           <!-- Consent-based Local-to-Cloud Migration -->
           <div id="account-migration-section" class="migration-card hidden">
             <div class="migration-title">LOCAL DATA MIGRATION</div>
@@ -353,8 +368,10 @@
           </div>
 
           <div class="logout-row">
+            <button type="button" id="account-export-btn" class="btn-ghost btn-sm">Export My Data (JSON)</button>
             <button type="button" id="logout-local-btn" class="btn-ghost btn-sm">Sign Out (This Device)</button>
             <button type="button" id="logout-global-btn" class="btn-ghost btn-sm btn-danger-ghost">Sign Out Everywhere</button>
+            <button type="button" id="account-delete-btn" class="btn-ghost btn-sm btn-danger-ghost">Delete Account</button>
           </div>
         </div>
 
