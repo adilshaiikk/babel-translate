@@ -4,7 +4,7 @@
   "description": "Client-side translation web app supporting 100+ world languages, placeholder glossary preservation, chunked long-document translation, timestamp-preserving SRT/VTT subtitles, and Web Speech API.",
   "main": "app.js",
   "scripts": {
-    "start": "npx serve .",
+    "start": "python -m http.server 8094",
     "test": "node --test tests/smoke.test.mjs"
   },
   "keywords": [
