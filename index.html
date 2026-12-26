@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://translate.googleapis.com https://api.mymemory.translated.net;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.supabase.co; media-src 'self' blob:; connect-src 'self' https://translate.googleapis.com https://api.mymemory.translated.net https://*.supabase.co;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BABEL // 2035 Universal Translator</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
+  <script src="identityClient.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -31,6 +32,10 @@
           <span class="icon">⌘</span>
           <span>Language Palette</span>
           <kbd class="kbd">Ctrl+K</kbd>
+        </button>
+        <button type="button" id="account-trigger" class="btn-ghost account-trigger" aria-haspopup="dialog" aria-controls="account-modal" title="Account &amp; Sync">
+          <img id="header-avatar-img" class="header-avatar hidden" alt="" />
+          <span id="account-trigger-label">Account</span>
         </button>
       </div>
     </header>
@@ -255,6 +260,112 @@
         />
       </div>
       <ul id="palette-list" class="palette-list" role="listbox"></ul>
+    </div>
+  </div>
+
+  <!-- Account & Profile Modal -->
+  <div id="account-modal" class="palette-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="palette-modal account-modal glass-panel">
+      <div class="palette-header">
+        <span id="account-modal-title" class="palette-label">ACCOUNT &amp; UNIFIED IDENTITY</span>
+        <button type="button" id="account-modal-close" class="btn-icon" aria-label="Close Account Modal">✕</button>
+      </div>
+
+      <div class="account-modal-body">
+        <div id="account-status-msg" class="account-status hidden" role="status" aria-live="polite"></div>
+
+        <div id="account-unconfigured-note" class="account-note hidden">
+          Cloud sync is not configured for this deployment. Running in <strong>local-only mode</strong> — your glossary and translation log stay in your browser.
+        </div>
+
+        <!-- Signed-Out Auth Section -->
+        <div id="account-auth-section" class="account-section">
+          <div class="account-tabs" role="tablist" aria-label="Authentication Mode">
+            <button type="button" id="auth-tab-login" class="mode-pill active" role="tab" aria-selected="true">Sign In</button>
+            <button type="button" id="auth-tab-register" class="mode-pill" role="tab" aria-selected="false">Register</button>
+            <button type="button" id="auth-tab-reset" class="mode-pill" role="tab" aria-selected="false">Reset Password</button>
+          </div>
+
+          <form id="auth-login-form" class="account-form">
+            <label class="field-label" for="login-email">Email</label>
+            <input type="email" id="login-email" class="account-input" autocomplete="email" required placeholder="you@example.com" />
+            <label class="field-label" for="login-password">Password</label>
+            <input type="password" id="login-password" class="account-input" autocomplete="current-password" required placeholder="••••••••" />
+            <label class="checkbox-row">
+              <input type="checkbox" id="auth-remember-me" />
+              <span>Keep me signed in on this device</span>
+            </label>
+            <button type="submit" id="login-submit-btn" class="btn-primary">Sign In</button>
+          </form>
+
+          <form id="auth-register-form" class="account-form hidden">
+            <label class="field-label" for="register-email">Email</label>
+            <input type="email" id="register-email" class="account-input" autocomplete="email" required placeholder="you@example.com" />
+            <label class="field-label" for="register-password">Password</label>
+            <input type="password" id="register-password" class="account-input" autocomplete="new-password" required minlength="6" placeholder="Minimum 6 characters" />
+            <label class="field-label" for="register-display-name">Display Name (optional)</label>
+            <input type="text" id="register-display-name" class="account-input" autocomplete="name" placeholder="Your name" />
+            <label class="checkbox-row">
+              <input type="checkbox" id="register-remember-me" />
+              <span>Keep me signed in on this device</span>
+            </label>
+            <button type="submit" id="register-submit-btn" class="btn-primary">Create Account</button>
+          </form>
+
+          <form id="auth-reset-form" class="account-form hidden">
+            <label class="field-label" for="reset-email">Account Email</label>
+            <input type="email" id="reset-email" class="account-input" autocomplete="email" required placeholder="you@example.com" />
+            <button type="submit" id="reset-submit-btn" class="btn-primary">Send Password Reset Link</button>
+          </form>
+        </div>
+
+        <!-- Signed-In Profile Section -->
+        <div id="account-profile-section" class="account-section hidden">
+          <div class="profile-avatar-row">
+            <div class="profile-avatar-preview">
+              <img id="profile-avatar-img" class="profile-avatar-img hidden" alt="User Avatar" />
+              <span id="profile-avatar-fallback" class="profile-avatar-fallback" aria-hidden="true">?</span>
+            </div>
+            <div class="profile-avatar-controls">
+              <label for="profile-avatar-input" class="field-label">Avatar (PNG, JPEG, WebP · max 2 MiB)</label>
+              <input type="file" id="profile-avatar-input" accept="image/png,image/jpeg,image/webp" class="account-file-input" />
+            </div>
+          </div>
+
+          <form id="profile-form" class="account-form">
+            <label class="field-label" for="profile-username">Username</label>
+            <input type="text" id="profile-username" class="account-input" placeholder="username" maxlength="40" />
+            <label class="field-label" for="profile-display-name">Display Name</label>
+            <input type="text" id="profile-display-name" class="account-input" placeholder="Display Name" maxlength="80" />
+            <label class="field-label" for="profile-bio">Bio</label>
+            <textarea id="profile-bio" class="account-input account-textarea" rows="2" placeholder="Short bio..." maxlength="240"></textarea>
+            <button type="submit" id="profile-save-btn" class="btn-primary">Save Profile</button>
+          </form>
+
+          <!-- Consent-based Local-to-Cloud Migration -->
+          <div id="account-migration-section" class="migration-card hidden">
+            <div class="migration-title">LOCAL DATA MIGRATION</div>
+            <p id="migration-preview-text" class="migration-desc"></p>
+            <div class="migration-actions">
+              <button type="button" id="migrate-start-btn" class="btn-ghost btn-sm">Migrate Local Data to Cloud</button>
+            </div>
+            <p id="migration-status" class="migration-status" role="status" aria-live="polite"></p>
+          </div>
+
+          <div class="logout-row">
+            <button type="button" id="logout-local-btn" class="btn-ghost btn-sm">Sign Out (This Device)</button>
+            <button type="button" id="logout-global-btn" class="btn-ghost btn-sm btn-danger-ghost">Sign Out Everywhere</button>
+          </div>
+        </div>
+
+        <!-- Privacy Toggle (Applies to both local & cloud history) -->
+        <div id="account-privacy-section" class="account-privacy">
+          <label class="checkbox-row">
+            <input type="checkbox" id="history-enabled-toggle" checked />
+            <span>Save translation history (local &amp; cloud)</span>
+          </label>
+        </div>
+      </div>
     </div>
   </div>
 </body>
