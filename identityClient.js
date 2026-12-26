@@ -584,6 +584,27 @@
       return { ok: true };
     }
 
+    async function resendConfirmation(email, { emailRedirectTo } = {}) {
+      assertConfigured();
+      const body = { type: "signup", email: String(email || "").trim() };
+      if (emailRedirectTo) body.options = { email_redirect_to: emailRedirectTo };
+      const res = await apiFetch("/auth/v1/resend", {
+        method: "POST",
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        const payload = await parseJsonSafe(res);
+        if (res.status === 429) {
+          const err = new Error("Email rate limit exceeded. Please wait before requesting another confirmation email.");
+          err.status = 429;
+          err.retryable = true;
+          throw err;
+        }
+        throw new Error((payload && (payload.msg || payload.message)) || `Resend failed (${res.status})`);
+      }
+      return { ok: true };
+    }
+
     async function signOut(scope = "local") {
       const normalizedScope = scope === "global" ? "global" : "local";
       const token = currentSession ? currentSession.access_token : "";
@@ -730,6 +751,84 @@
         size: validation.size,
         signedUrl
       };
+    }
+
+    async function deleteAvatar(objectPath = "", userId) {
+      const uid = userId || (currentSession && currentSession.user && currentSession.user.id);
+      if (!uid) throw new Error("Sign in required to delete avatar.");
+      const targets = [];
+      if (objectPath) {
+        targets.push(String(objectPath).replace(/^\/+/, "").replace(/^avatars\//, ""));
+      } else {
+        const listRes = await apiFetch(
+          "/storage/v1/object/list/avatars",
+          {
+            method: "POST",
+            body: JSON.stringify({ prefix: `${uid}/`, limit: 100, offset: 0 })
+          },
+          { auth: true }
+        );
+        const listData = await parseJsonSafe(listRes);
+        if (!listRes.ok) {
+          const err = new Error((listData && (listData.message || listData.error)) || `Avatar list failed (${listRes.status})`);
+          err.retryable = true;
+          err.stage = "storage_cleanup";
+          throw err;
+        }
+        if (Array.isArray(listData)) {
+          for (const item of listData) {
+            if (item && item.name) targets.push(`${uid}/${item.name}`);
+          }
+        }
+      }
+
+      for (const relPath of targets) {
+        const delRes = await apiFetch(`/storage/v1/object/avatars/${relPath}`, { method: "DELETE" }, { auth: true });
+        if (!delRes.ok && delRes.status !== 404) {
+          const delData = await parseJsonSafe(delRes);
+          const err = new Error(`Avatar storage cleanup failed (${(delData && (delData.message || delData.error)) || delRes.status}). Retryable.`);
+          err.retryable = true;
+          err.stage = "storage_cleanup";
+          throw err;
+        }
+      }
+
+      const patchRes = await apiFetch(
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ avatar_path: null, updated_at: new Date().toISOString() })
+        },
+        { auth: true }
+      );
+      if (!patchRes.ok) {
+        const patchData = await parseJsonSafe(patchRes);
+        throw new Error((patchData && patchData.message) || `Failed to clear avatar_path (${patchRes.status})`);
+      }
+      return { ok: true, deletedPaths: targets };
+    }
+
+    async function deleteAccount() {
+      const uid = currentSession && currentSession.user && currentSession.user.id;
+      if (!uid) throw new Error("Sign in required to delete account.");
+      await deleteAvatar("", uid);
+      const res = await apiFetch(
+        "/functions/v1/delete-account",
+        {
+          method: "POST",
+          body: JSON.stringify({ confirm: true })
+        },
+        { auth: true }
+      );
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        const err = new Error((data && (data.error || data.message)) || `Account deletion failed (${res.status})`);
+        err.retryable = res.status >= 500 || Boolean(data && data.retryable);
+        throw err;
+      }
+      clearStoredSession();
+      notify("SIGNED_OUT", null);
+      return { ok: true, deletedUserId: uid, ...(data || {}) };
     }
 
     async function listGlossaryTerms(userId) {
@@ -889,6 +988,7 @@
       signUp,
       signInWithPassword,
       resetPasswordForEmail,
+      resendConfirmation,
       signOut,
       getProfile,
       upsertProfile,
@@ -896,6 +996,8 @@
       upsertPreferences,
       uploadAvatar,
       createAvatarSignedUrl,
+      deleteAvatar,
+      deleteAccount,
       listGlossaryTerms,
       upsertGlossaryTerms,
       deleteGlossaryTerm,
