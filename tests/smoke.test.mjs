@@ -1624,3 +1624,327 @@ test('Regression: translateSubtitlesDoc() surfaces glossaryWarnings with WARN st
   assert.ok(elements.get('status-banner').classList.contains('status-warn'));
   assert.match(elements.get('status-msg').textContent, /Glossary warning:.*__BABEL_TERM_0__/);
 });
+
+const identity = require(path.join(root, 'identityClient.js'));
+
+function makeMemoryStorage() {
+  const store = new Map();
+  return {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+    _dump: () => Object.fromEntries(store.entries())
+  };
+}
+
+test('CSP and index.html include Supabase origins, script-src self, and Account modal', () => {
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  assert.match(html, /connect-src 'self' https:\/\/translate\.googleapis\.com https:\/\/api\.mymemory\.translated\.net https:\/\/\*\.supabase\.co/);
+  assert.match(html, /img-src 'self' data: blob: https:\/\/\*\.supabase\.co/);
+  assert.match(html, /script-src 'self'/);
+  assert.match(html, /<script src="identityClient\.js" defer><\/script>/);
+  assert.match(html, /id="account-trigger"/);
+  assert.match(html, /id="account-modal"/);
+  assert.match(html, /id="history-enabled-toggle"/);
+});
+
+test('Identity PKCE S256, ?code= exchange, URL scrubbing, storage opt-in, expiry recovery, and local/global logout', async () => {
+  const pkce = await identity.createPkcePair();
+  assert.equal(pkce.method, 'S256');
+  assert.ok(pkce.verifier.length >= 43);
+  assert.ok(pkce.challenge.length >= 43);
+  assert.notEqual(pkce.verifier, pkce.challenge);
+
+  const sessionStore = makeMemoryStorage();
+  const localStore = makeMemoryStorage();
+  let replacedUrl = null;
+  const mockWin = {
+    location: {
+      origin: 'https://babel.example',
+      pathname: '/',
+      href: 'https://babel.example/?code=auth-code-123&state=xyz#access_token=leaked',
+      search: '?code=auth-code-123&state=xyz'
+    },
+    history: {
+      replaceState: (_s, _t, url) => { replacedUrl = url; }
+    }
+  };
+
+  const calls = [];
+  const client = identity.createIdentityClient({
+    config: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon-key' },
+    storageSession: sessionStore,
+    storageLocal: localStore,
+    windowObj: mockWin,
+    documentObj: { title: 'Babel' },
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, body: init.body });
+      if (url.includes('/auth/v1/authorize')) {
+        return { ok: true, status: 200, text: async () => '{}' };
+      }
+      if (url.includes('grant_type=pkce')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            access_token: 'pkce-access',
+            refresh_token: 'pkce-refresh',
+            expires_in: 3600,
+            user: { id: 'uid-1', email: 'a@b.com' }
+          })
+        };
+      }
+      if (url.includes('grant_type=password')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            access_token: 'pw-access',
+            refresh_token: 'pw-refresh',
+            expires_in: 3600,
+            user: { id: 'uid-1', email: 'a@b.com' }
+          })
+        };
+      }
+      if (url.includes('grant_type=refresh_token')) {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'invalid_grant' }) };
+      }
+      if (url.includes('/auth/v1/logout')) {
+        return { ok: true, status: 204, text: async () => '' };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
+  });
+
+  // OAuth URL uses S256
+  const oauthUrl = await client.getOAuthSignInUrl('github');
+  assert.match(oauthUrl, /code_challenge_method=S256/);
+  assert.match(oauthUrl, /code_challenge=/);
+
+  // ?code= exchange & URL scrubbing
+  const restored = await client.restoreSession();
+  assert.equal(restored.access_token, 'pkce-access');
+  assert.equal(replacedUrl, '/');
+  assert.ok(sessionStore.getItem(identity.SESSION_STORAGE_KEY));
+  assert.equal(localStore.getItem(identity.SESSION_STORAGE_KEY), null);
+
+  // Sign out global
+  await client.signOut('global');
+  assert.ok(calls.some((c) => c.url.includes('/auth/v1/logout?scope=global')));
+  assert.equal(sessionStore.getItem(identity.SESSION_STORAGE_KEY), null);
+
+  // Sign in with "Keep me signed in" -> localStorage
+  await client.signInWithPassword({ email: 'a@b.com', password: 'secret', rememberMe: true });
+  assert.equal(sessionStore.getItem(identity.SESSION_STORAGE_KEY), null);
+  assert.ok(localStore.getItem(identity.SESSION_STORAGE_KEY));
+
+  // Sign out local
+  await client.signOut('local');
+  assert.ok(calls.some((c) => c.url.includes('/auth/v1/logout?scope=local')));
+  assert.equal(localStore.getItem(identity.SESSION_STORAGE_KEY), null);
+
+  // Expired session recovery
+  const events = [];
+  client.onAuthStateChange((ev) => events.push(ev));
+  sessionStore.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify({
+    access_token: 'old',
+    refresh_token: 'bad-refresh',
+    expires_at: 100
+  }));
+  mockWin.location.search = '';
+  const expiredResult = await client.restoreSession();
+  assert.equal(expiredResult, null);
+  assert.ok(events.includes('EXPIRED'));
+  assert.equal(sessionStore.getItem(identity.SESSION_STORAGE_KEY), null);
+  client.destroy();
+});
+
+test('Avatar magic-byte validation accepts PNG/JPEG/WebP and rejects SVG, fake MIME, empty, and >2 MiB', () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00]);
+  const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+  const svgSpoofedAsPng = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  const oversized = new Uint8Array(identity.MAX_AVATAR_BYTES + 1);
+  oversized.set(png, 0);
+
+  assert.deepEqual(identity.validateAvatarBytes(png, 'image/png').ext, 'png');
+  assert.deepEqual(identity.validateAvatarBytes(jpg, 'image/jpeg').ext, 'jpg');
+  assert.deepEqual(identity.validateAvatarBytes(webp, 'image/webp').ext, 'webp');
+
+  const svgRes = identity.validateAvatarBytes(svgSpoofedAsPng, 'image/png');
+  assert.equal(svgRes.ok, false);
+
+  const svgMimeRes = identity.validateAvatarBytes(png, 'image/svg+xml');
+  assert.equal(svgMimeRes.ok, false);
+
+  const emptyRes = identity.validateAvatarBytes(new Uint8Array(0), 'image/png');
+  assert.equal(emptyRes.ok, false);
+
+  const bigRes = identity.validateAvatarBytes(oversized, 'image/png');
+  assert.equal(bigRes.ok, false);
+});
+
+test('babel_history_enabled = false blocks BOTH local and cloud history persistence while keeping translation working', async () => {
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: '',
+      checked: id === 'history-enabled-toggle',
+      textContent: '',
+      innerHTML: '',
+      options: [],
+      classList: {
+        add: (...cls) => cls.forEach((c) => classes.add(c)),
+        remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c)
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      setAttribute: () => {},
+      removeAttribute: () => {},
+      appendChild: () => {},
+      dispatch: async (ev, payload = {}) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ target: elements.get(id), preventDefault: () => {}, ...payload });
+        }
+      }
+    };
+  };
+
+  for (const id of [
+    'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+    'char-count', 'status-banner', 'status-msg', 'provider-badge', 'translation-status',
+    'latency-badge', 'history-list', 'history-enabled-toggle', 'account-trigger',
+    'account-trigger-label', 'account-modal'
+  ]) {
+    elements.set(id, makeEl(id));
+  }
+
+  const docListeners = new Map();
+  const mockDocument = {
+    getElementById: (id) => elements.get(id) || null,
+    createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+    createElement: () => makeEl('dyn'),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }
+  };
+  elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+  elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+  const localStore = makeMemoryStorage();
+  const sessionStore = makeMemoryStorage();
+  sessionStore.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify({
+    access_token: 'tok',
+    refresh_token: 'ref',
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    user: { id: 'uid-1', email: 'u@example.com' }
+  }));
+
+  const cloudWrites = [];
+  const sandbox = {
+    document: mockDocument,
+    window: {
+      __NVM_IDENTITY_CONFIG__: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon' },
+      localStorage: localStore,
+      sessionStorage: sessionStore
+    },
+    localStorage: localStore,
+    sessionStorage: sessionStore,
+    Option: function (text, value) { return { text, value }; },
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async (url, init = {}) => {
+      if (url.includes('translate.googleapis.com')) {
+        return { ok: true, status: 200, json: async () => [[['Hola mundo', 'Hello world']], null, 'en'] };
+      }
+      if (url.includes('babel_translation_history') && init.method === 'POST') {
+        cloudWrites.push(url);
+      }
+      if (url.includes('user_preferences')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([{ user_id: 'uid-1', babel_history_enabled: false }]) };
+      }
+      return { ok: true, status: 200, text: async () => '[]' };
+    }
+  };
+  sandbox.window.NvmIdentity = identity;
+
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  // Disable history via toggle
+  elements.get('history-enabled-toggle').checked = false;
+  await elements.get('history-enabled-toggle').dispatch('change');
+  assert.equal(localStore.getItem('babel_translate_history_enabled_v1'), 'false');
+
+  // Perform translation
+  elements.get('source-lang').value = 'en';
+  elements.get('target-lang').value = 'es';
+  elements.get('source-text').value = 'Hello world';
+  await elements.get('source-text').dispatch('input');
+  await new Promise((r) => setTimeout(r, 520));
+
+  // Translation works, but BOTH local and cloud history writes are blocked
+  assert.equal(elements.get('target-text').value, 'Hola mundo');
+  assert.equal(localStore.getItem('babel_translate_history_v1'), null);
+  assert.equal(cloudWrites.length, 0);
+});
+
+test('Consent-based migration preserves localStorage on failure and succeeds on retry', async () => {
+  const sessionStore = makeMemoryStorage();
+  sessionStore.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify({
+    access_token: 'tok',
+    refresh_token: 'ref',
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    user: { id: 'uid-1', email: 'u@example.com' }
+  }));
+  const localStore = makeMemoryStorage();
+  localStore.setItem('babel_translate_glossary_v1', JSON.stringify([{ source: 'Acme', target: 'Acme' }]));
+  localStore.setItem('babel_translate_history_v1', JSON.stringify([{ src: 'en', tgt: 'es', source: 'Hi', target: 'Hola' }]));
+
+  let shouldFail = true;
+  const client = identity.createIdentityClient({
+    config: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon' },
+    storageSession: sessionStore,
+    storageLocal: localStore,
+    fetchImpl: async (url) => {
+      if (url.includes('/rest/v1/rpc/migrate_local_batch')) {
+        if (shouldFail) {
+          return { ok: false, status: 500, text: async () => JSON.stringify({ message: 'Transient RPC error' }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, migrated: 2 }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
+  });
+
+  await client.restoreSession();
+
+  // Failure preserves localStorage
+  await assert.rejects(() => client.migrateLocalBatch({
+    glossary: JSON.parse(localStore.getItem('babel_translate_glossary_v1')),
+    history: JSON.parse(localStore.getItem('babel_translate_history_v1'))
+  }), /Transient RPC error/);
+  assert.ok(localStore.getItem('babel_translate_glossary_v1'));
+  assert.ok(localStore.getItem('babel_translate_history_v1'));
+
+  // Retry succeeds & verifies
+  shouldFail = false;
+  const res = await client.migrateLocalBatch({
+    glossary: JSON.parse(localStore.getItem('babel_translate_glossary_v1')),
+    history: JSON.parse(localStore.getItem('babel_translate_history_v1'))
+  });
+  assert.equal(res.verified, true);
+  assert.equal(res.data.migrated, 2);
+  client.destroy();
+});

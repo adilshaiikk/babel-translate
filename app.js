@@ -128,7 +128,40 @@ const OFFLINE_PHRASEBOOK = {
 
 const HISTORY_KEY = "babel_translate_history_v1";
 const GLOSSARY_KEY = "babel_translate_glossary_v1";
+const HISTORY_ENABLED_KEY = "babel_translate_history_enabled_v1";
+const MIGRATED_FLAG_KEY = "babel_translate_cloud_migrated_v1";
 const MAX_HISTORY = 25;
+
+function isHistoryEnabled(storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!storage) return true;
+  try {
+    return storage.getItem(HISTORY_ENABLED_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function setHistoryEnabled(enabled, storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!storage) return;
+  try {
+    storage.setItem(HISTORY_ENABLED_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getNvmIdentityApi() {
+  if (typeof window !== "undefined" && window.NvmIdentity) return window.NvmIdentity;
+  if (typeof globalThis !== "undefined" && globalThis.NvmIdentity) return globalThis.NvmIdentity;
+  if (typeof require === "function") {
+    try {
+      return require("./identityClient.js");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 const LONG_DOC_WARNING_CHARS = 5000;
 const GOOGLE_CHUNK_SIZE = 1500;
 const MYMEMORY_CHUNK_SIZE = 450;
@@ -995,6 +1028,13 @@ if (typeof document !== "undefined") {
     let activeSubtitleFileName = "";
     let activeTranslatedCues = null;
     let activeSubtitleRunId = 0;
+    let historyEnabled = isHistoryEnabled();
+    let currentAvatarPath = null;
+
+    const identityApi = getNvmIdentityApi();
+    const identity = identityApi && typeof identityApi.createIdentityClient === "function"
+      ? identityApi.createIdentityClient()
+      : null;
 
     function normalizeSelectLangCode(code, selectEl, fallback = "auto") {
       if (!code || !selectEl) return fallback;
@@ -1243,6 +1283,9 @@ if (typeof document !== "undefined") {
     }
 
     function saveHistory(entry) {
+      if (!historyEnabled) {
+        return;
+      }
       const history = getHistory();
       if (history.length > 0 && history[0].source === entry.source && history[0].tgt === entry.tgt) {
         return;
@@ -1255,6 +1298,9 @@ if (typeof document !== "undefined") {
         // Ignore storage quota errors
       }
       renderHistory();
+      if (identity && identity.getSession()) {
+        identity.insertTranslationHistory(entry, { historyEnabled }).catch(() => {});
+      }
     }
 
     function renderHistory() {
@@ -1729,6 +1775,9 @@ if (typeof document !== "undefined") {
       clearHistoryBtn.addEventListener("click", () => {
         localStorage.removeItem(HISTORY_KEY);
         renderHistory();
+        if (identity && identity.getSession()) {
+          identity.clearTranslationHistory().catch(() => {});
+        }
       });
     }
 
@@ -1757,6 +1806,9 @@ if (typeof document !== "undefined") {
           const next = loadGlossary().filter((_, i) => i !== idx);
           saveGlossary(next);
           renderGlossary();
+          if (identity && identity.getSession()) {
+            identity.deleteGlossaryTerm(entry.source).catch(() => {});
+          }
         });
         li.appendChild(removeBtn);
         glossaryListEl.appendChild(li);
@@ -1774,7 +1826,442 @@ if (typeof document !== "undefined") {
         if (glossarySourceEl) glossarySourceEl.value = "";
         if (glossaryTargetEl) glossaryTargetEl.value = "";
         renderGlossary();
+        if (identity && identity.getSession()) {
+          identity.upsertGlossaryTerms([{ source, target }]).catch(() => {});
+        }
       });
+    }
+
+    // Unified Identity Account & Profile Modal Wiring
+    const accountTrigger = document.getElementById("account-trigger");
+    const accountTriggerLabel = document.getElementById("account-trigger-label");
+    const headerAvatarImg = document.getElementById("header-avatar-img");
+    const accountModal = document.getElementById("account-modal");
+    const accountModalClose = document.getElementById("account-modal-close");
+    const accountStatusMsg = document.getElementById("account-status-msg");
+    const accountUnconfiguredNote = document.getElementById("account-unconfigured-note");
+    const accountAuthSection = document.getElementById("account-auth-section");
+    const accountProfileSection = document.getElementById("account-profile-section");
+    const authTabLogin = document.getElementById("auth-tab-login");
+    const authTabRegister = document.getElementById("auth-tab-register");
+    const authTabReset = document.getElementById("auth-tab-reset");
+    const authLoginForm = document.getElementById("auth-login-form");
+    const authRegisterForm = document.getElementById("auth-register-form");
+    const authResetForm = document.getElementById("auth-reset-form");
+    const loginEmailEl = document.getElementById("login-email");
+    const loginPasswordEl = document.getElementById("login-password");
+    const authRememberMeEl = document.getElementById("auth-remember-me");
+    const registerEmailEl = document.getElementById("register-email");
+    const registerPasswordEl = document.getElementById("register-password");
+    const registerDisplayNameEl = document.getElementById("register-display-name");
+    const registerRememberMeEl = document.getElementById("register-remember-me");
+    const resetEmailEl = document.getElementById("reset-email");
+    const profileAvatarImg = document.getElementById("profile-avatar-img");
+    const profileAvatarFallback = document.getElementById("profile-avatar-fallback");
+    const profileAvatarInput = document.getElementById("profile-avatar-input");
+    const profileForm = document.getElementById("profile-form");
+    const profileUsernameEl = document.getElementById("profile-username");
+    const profileDisplayNameEl = document.getElementById("profile-display-name");
+    const profileBioEl = document.getElementById("profile-bio");
+    const historyEnabledToggle = document.getElementById("history-enabled-toggle");
+    const accountMigrationSection = document.getElementById("account-migration-section");
+    const migrationPreviewText = document.getElementById("migration-preview-text");
+    const migrateStartBtn = document.getElementById("migrate-start-btn");
+    const migrationStatusEl = document.getElementById("migration-status");
+    const logoutLocalBtn = document.getElementById("logout-local-btn");
+    const logoutGlobalBtn = document.getElementById("logout-global-btn");
+
+    function setAccountStatus(msg = "", isError = false) {
+      if (!accountStatusMsg) return;
+      if (!msg) {
+        accountStatusMsg.textContent = "";
+        accountStatusMsg.classList.add("hidden");
+        accountStatusMsg.classList.remove("is-error");
+        return;
+      }
+      accountStatusMsg.textContent = msg;
+      accountStatusMsg.classList.remove("hidden");
+      accountStatusMsg.classList.toggle("is-error", Boolean(isError));
+    }
+
+    function setAuthTab(tab) {
+      const tabs = [
+        [authTabLogin, authLoginForm, "login"],
+        [authTabRegister, authRegisterForm, "register"],
+        [authTabReset, authResetForm, "reset"]
+      ];
+      tabs.forEach(([btn, form, key]) => {
+        const active = key === tab;
+        if (btn) {
+          btn.classList.toggle("active", active);
+          if (typeof btn.setAttribute === "function") btn.setAttribute("aria-selected", active ? "true" : "false");
+        }
+        if (form) form.classList.toggle("hidden", !active);
+      });
+    }
+
+    function updateAvatarImages(url, label = "?") {
+      const initial = String(label || "?").trim().charAt(0).toUpperCase() || "?";
+      if (profileAvatarFallback) profileAvatarFallback.textContent = initial;
+      if (url) {
+        if (profileAvatarImg) {
+          profileAvatarImg.src = url;
+          profileAvatarImg.classList.remove("hidden");
+        }
+        if (profileAvatarFallback) profileAvatarFallback.classList.add("hidden");
+        if (headerAvatarImg) {
+          headerAvatarImg.src = url;
+          headerAvatarImg.classList.remove("hidden");
+        }
+      } else {
+        if (profileAvatarImg) {
+          profileAvatarImg.removeAttribute("src");
+          profileAvatarImg.classList.add("hidden");
+        }
+        if (profileAvatarFallback) profileAvatarFallback.classList.remove("hidden");
+        if (headerAvatarImg) {
+          headerAvatarImg.removeAttribute("src");
+          headerAvatarImg.classList.add("hidden");
+        }
+      }
+    }
+
+    function updateMigrationPreview() {
+      if (!accountMigrationSection || !migrationPreviewText) return;
+      const signedIn = Boolean(identity && identity.getSession());
+      let migrated = false;
+      try {
+        migrated = localStorage.getItem(MIGRATED_FLAG_KEY) === "1";
+      } catch {
+        migrated = false;
+      }
+      const localGlossary = loadGlossary();
+      const localHistory = getHistory();
+      if (!signedIn || migrated || (localGlossary.length === 0 && localHistory.length === 0)) {
+        accountMigrationSection.classList.add("hidden");
+        return;
+      }
+      migrationPreviewText.textContent = `Found ${localGlossary.length} glossary term(s) and ${localHistory.length} translation history item(s) stored locally on this device.`;
+      accountMigrationSection.classList.remove("hidden");
+    }
+
+    function renderAccountUi() {
+      const configured = Boolean(identity && identity.isConfigured());
+      const session = identity ? identity.getSession() : null;
+      if (historyEnabledToggle) historyEnabledToggle.checked = historyEnabled;
+
+      if (accountUnconfiguredNote) {
+        accountUnconfiguredNote.classList.toggle("hidden", configured);
+      }
+
+      if (!configured) {
+        if (accountAuthSection) accountAuthSection.classList.add("hidden");
+        if (accountProfileSection) accountProfileSection.classList.add("hidden");
+        if (accountTriggerLabel) accountTriggerLabel.textContent = "Local Mode";
+        updateAvatarImages("");
+        return;
+      }
+
+      if (session) {
+        if (accountAuthSection) accountAuthSection.classList.add("hidden");
+        if (accountProfileSection) accountProfileSection.classList.remove("hidden");
+        const userEmail = session.user && session.user.email ? session.user.email : "Signed In";
+        const displayLabel = (profileDisplayNameEl && profileDisplayNameEl.value.trim()) ||
+          (profileUsernameEl && profileUsernameEl.value.trim()) ||
+          userEmail;
+        if (accountTriggerLabel) accountTriggerLabel.textContent = displayLabel;
+        updateMigrationPreview();
+      } else {
+        if (accountAuthSection) accountAuthSection.classList.remove("hidden");
+        if (accountProfileSection) accountProfileSection.classList.add("hidden");
+        if (accountTriggerLabel) accountTriggerLabel.textContent = "Sign In";
+        currentAvatarPath = null;
+        updateAvatarImages("");
+      }
+    }
+
+    async function syncCloudState() {
+      if (!identity || !identity.isConfigured() || !identity.getSession()) return;
+      try {
+        const [profile, prefs, cloudGlossary, cloudHistory] = await Promise.all([
+          identity.getProfile().catch(() => null),
+          identity.getPreferences().catch(() => null),
+          identity.listGlossaryTerms().catch(() => []),
+          identity.listTranslationHistory().catch(() => [])
+        ]);
+
+        if (profile) {
+          if (profileUsernameEl) profileUsernameEl.value = profile.username || "";
+          if (profileDisplayNameEl) profileDisplayNameEl.value = profile.display_name || "";
+          if (profileBioEl) profileBioEl.value = profile.bio || "";
+          currentAvatarPath = profile.avatar_url || null;
+          if (currentAvatarPath) {
+            try {
+              const signedUrl = await identity.createAvatarSignedUrl(currentAvatarPath);
+              updateAvatarImages(signedUrl, profile.display_name || profile.username || "U");
+            } catch {
+              updateAvatarImages("", profile.display_name || profile.username || "U");
+            }
+          } else {
+            updateAvatarImages("", profile.display_name || profile.username || "U");
+          }
+        }
+
+        if (prefs && typeof prefs.babel_history_enabled === "boolean") {
+          historyEnabled = prefs.babel_history_enabled;
+          setHistoryEnabled(historyEnabled);
+          if (historyEnabledToggle) historyEnabledToggle.checked = historyEnabled;
+        }
+
+        if (Array.isArray(cloudGlossary) && cloudGlossary.length > 0) {
+          const local = loadGlossary();
+          const merged = new Map();
+          cloudGlossary.forEach((row) => {
+            if (row && row.source_term) {
+              merged.set(row.source_term.toLowerCase(), { source: row.source_term, target: row.target_term || row.source_term });
+            }
+          });
+          local.forEach((item) => {
+            if (item && item.source && !merged.has(item.source.toLowerCase())) {
+              merged.set(item.source.toLowerCase(), item);
+            }
+          });
+          saveGlossary(Array.from(merged.values()));
+          renderGlossary();
+        }
+
+        if (historyEnabled && Array.isArray(cloudHistory) && cloudHistory.length > 0) {
+          const localHist = getHistory();
+          const cloudMapped = cloudHistory.map((row) => ({
+            src: row.source_lang,
+            tgt: row.target_lang,
+            source: row.source_text,
+            target: row.target_text,
+            engine: row.engine,
+            ts: row.created_at ? Date.parse(row.created_at) : Date.now()
+          }));
+          const combined = [...cloudMapped, ...localHist].slice(0, MAX_HISTORY);
+          try {
+            localStorage.setItem(HISTORY_KEY, JSON.stringify(combined));
+          } catch {
+            // Ignore storage errors
+          }
+          renderHistory();
+        }
+
+        renderAccountUi();
+      } catch {
+        // Keep UI responsive on partial cloud sync failure
+      }
+    }
+
+    function openAccountModal() {
+      if (!accountModal) return;
+      setAccountStatus("");
+      renderAccountUi();
+      accountModal.classList.remove("hidden");
+      if (accountModalClose && typeof accountModalClose.focus === "function") {
+        accountModalClose.focus();
+      }
+    }
+
+    function closeAccountModal() {
+      if (!accountModal) return;
+      accountModal.classList.add("hidden");
+    }
+
+    if (accountTrigger) accountTrigger.addEventListener("click", openAccountModal);
+    if (accountModalClose) accountModalClose.addEventListener("click", closeAccountModal);
+    if (accountModal) {
+      accountModal.addEventListener("click", (e) => {
+        if (e.target === accountModal) closeAccountModal();
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && accountModal && !accountModal.classList.contains("hidden")) {
+        closeAccountModal();
+      }
+    });
+
+    if (authTabLogin) authTabLogin.addEventListener("click", () => setAuthTab("login"));
+    if (authTabRegister) authTabRegister.addEventListener("click", () => setAuthTab("register"));
+    if (authTabReset) authTabReset.addEventListener("click", () => setAuthTab("reset"));
+
+    if (authLoginForm) {
+      authLoginForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!identity) return;
+        setAccountStatus("Signing in...");
+        try {
+          await identity.signInWithPassword({
+            email: String(loginEmailEl ? loginEmailEl.value : "").trim(),
+            password: String(loginPasswordEl ? loginPasswordEl.value : ""),
+            rememberMe: Boolean(authRememberMeEl && authRememberMeEl.checked)
+          });
+          setAccountStatus("Signed in successfully.");
+          await syncCloudState();
+        } catch (err) {
+          setAccountStatus(err.message || "Sign in failed.", true);
+        }
+      });
+    }
+
+    if (authRegisterForm) {
+      authRegisterForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!identity) return;
+        setAccountStatus("Creating account...");
+        try {
+          const result = await identity.signUp({
+            email: String(registerEmailEl ? registerEmailEl.value : "").trim(),
+            password: String(registerPasswordEl ? registerPasswordEl.value : ""),
+            data: { display_name: String(registerDisplayNameEl ? registerDisplayNameEl.value : "").trim() },
+            rememberMe: Boolean(registerRememberMeEl && registerRememberMeEl.checked)
+          });
+          if (result.confirmationRequired) {
+            setAccountStatus("Account created! Check your email to confirm before signing in.");
+          } else {
+            setAccountStatus("Account created and signed in.");
+            await syncCloudState();
+          }
+        } catch (err) {
+          setAccountStatus(err.message || "Registration failed.", true);
+        }
+      });
+    }
+
+    if (authResetForm) {
+      authResetForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!identity) return;
+        setAccountStatus("Sending reset link...");
+        try {
+          await identity.resetPasswordForEmail(String(resetEmailEl ? resetEmailEl.value : "").trim());
+          setAccountStatus("Password reset email sent. Check your inbox.");
+        } catch (err) {
+          setAccountStatus(err.message || "Password reset failed.", true);
+        }
+      });
+    }
+
+    if (profileAvatarInput) {
+      profileAvatarInput.addEventListener("change", async (e) => {
+        const file = e.target && e.target.files && e.target.files[0];
+        if (!file || !identity) return;
+        setAccountStatus("Validating and uploading avatar...");
+        try {
+          const uploaded = await identity.uploadAvatar(file);
+          currentAvatarPath = uploaded.path;
+          await identity.upsertProfile({
+            username: profileUsernameEl ? profileUsernameEl.value : "",
+            display_name: profileDisplayNameEl ? profileDisplayNameEl.value : "",
+            bio: profileBioEl ? profileBioEl.value : "",
+            avatar_url: currentAvatarPath
+          });
+          updateAvatarImages(uploaded.signedUrl, profileDisplayNameEl ? profileDisplayNameEl.value : "U");
+          setAccountStatus("Avatar updated.");
+        } catch (err) {
+          setAccountStatus(err.message || "Avatar upload failed.", true);
+        }
+      });
+    }
+
+    if (profileForm) {
+      profileForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!identity) return;
+        setAccountStatus("Saving profile...");
+        try {
+          await identity.upsertProfile({
+            username: profileUsernameEl ? profileUsernameEl.value : "",
+            display_name: profileDisplayNameEl ? profileDisplayNameEl.value : "",
+            bio: profileBioEl ? profileBioEl.value : "",
+            avatar_url: currentAvatarPath
+          });
+          setAccountStatus("Profile saved.");
+          renderAccountUi();
+        } catch (err) {
+          setAccountStatus(err.message || "Failed to save profile.", true);
+        }
+      });
+    }
+
+    if (historyEnabledToggle) {
+      historyEnabledToggle.addEventListener("change", async () => {
+        historyEnabled = Boolean(historyEnabledToggle.checked);
+        setHistoryEnabled(historyEnabled);
+        if (identity && identity.getSession()) {
+          try {
+            await identity.upsertPreferences({ babel_history_enabled: historyEnabled });
+            setAccountStatus(historyEnabled ? "Translation history enabled." : "Translation history paused (local & cloud).");
+          } catch (err) {
+            setAccountStatus(err.message || "Failed to update preference.", true);
+          }
+        }
+      });
+    }
+
+    if (migrateStartBtn) {
+      migrateStartBtn.addEventListener("click", async () => {
+        if (!identity || !identity.getSession()) return;
+        const localGlossary = loadGlossary();
+        const localHistory = getHistory();
+        migrateStartBtn.disabled = true;
+        if (migrationStatusEl) migrationStatusEl.textContent = "Migrating local data to cloud...";
+        try {
+          const result = await identity.migrateLocalBatch({ glossary: localGlossary, history: localHistory });
+          if (!result || !result.verified) {
+            throw new Error("Migration could not be verified. Local data preserved.");
+          }
+          try {
+            localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+          } catch {
+            // Ignore storage errors
+          }
+          if (migrationStatusEl) migrationStatusEl.textContent = "Migration verified and complete.";
+          await syncCloudState();
+        } catch (err) {
+          if (migrationStatusEl) migrationStatusEl.textContent = `${err.message || "Migration failed."} Local data preserved.`;
+          migrateStartBtn.textContent = "Retry Migration";
+        } finally {
+          migrateStartBtn.disabled = false;
+        }
+      });
+    }
+
+    if (logoutLocalBtn) {
+      logoutLocalBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        await identity.signOut("local");
+        setAccountStatus("Signed out from this device.");
+        renderAccountUi();
+      });
+    }
+
+    if (logoutGlobalBtn) {
+      logoutGlobalBtn.addEventListener("click", async () => {
+        if (!identity) return;
+        await identity.signOut("global");
+        setAccountStatus("Signed out from all devices.");
+        renderAccountUi();
+      });
+    }
+
+    if (identity) {
+      identity.onAuthStateChange((event) => {
+        if (event === "EXPIRED") {
+          setAccountStatus("Your session expired. Switched to local mode — sign in again to sync.", true);
+        }
+        renderAccountUi();
+      });
+      identity.restoreSession().then((session) => {
+        renderAccountUi();
+        if (session) syncCloudState();
+      }).catch(() => {
+        renderAccountUi();
+      });
+    } else {
+      renderAccountUi();
     }
 
     populateLanguages();
@@ -1793,6 +2280,8 @@ if (typeof module !== "undefined" && module.exports) {
     formatHistoryItemHtml,
     loadGlossary,
     saveGlossary,
+    isHistoryEnabled,
+    setHistoryEnabled,
     protectWithGlossary,
     restoreGlossary,
     applyGlossary,
