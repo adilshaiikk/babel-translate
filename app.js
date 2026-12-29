@@ -1431,17 +1431,30 @@ if (typeof document !== "undefined") {
         micBtn.title = "Voice input not supported in this browser";
       } else {
         recognition = new SpeechRecognition();
-        recognition.continuous = false;
-        recognition.interimResults = false;
+        recognition.continuous = true;
+        recognition.interimResults = true;
 
+        let finalTranscript = "";
         recognition.onresult = (event) => {
-          const transcript = event.results[0][0].transcript;
+          let interimTranscript = "";
+          let hasFinal = false;
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const res = event.results[i];
+            if (res.isFinal) {
+              finalTranscript += res[0].transcript;
+              hasFinal = true;
+            } else {
+              interimTranscript += res[0].transcript;
+            }
+          }
           if (sourceTextEl) {
-            clearTimeout(debounceTimer);
-            translator.cancel();
-            sourceTextEl.value = transcript;
+            sourceTextEl.value = (finalTranscript + interimTranscript).trim();
             updateCharCount();
-            translateText();
+            if (hasFinal) {
+              clearTimeout(debounceTimer);
+              translator.cancel();
+              translateText();
+            }
           }
         };
 
@@ -1473,6 +1486,7 @@ if (typeof document !== "undefined") {
           } else {
             const voiceCfg = resolveVoiceInputLang(sourceLangEl ? sourceLangEl.value : "en", navigator.language || "en-US");
             recognition.lang = voiceCfg.lang;
+            finalTranscript = sourceTextEl && sourceTextEl.value.trim() ? sourceTextEl.value.trim() + " " : "";
             try {
               recognition.start();
               isListening = true;
