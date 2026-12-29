@@ -5,3 +5,7 @@ Thumbs.db
 .env
 dist/
 build/
+
+config.js
+
+.vercel

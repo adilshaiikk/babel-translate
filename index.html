@@ -4,22 +4,81 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://*.supabase.co; media-src 'self' blob:; connect-src 'self' https://translate.googleapis.com https://api.mymemory.translated.net https://*.supabase.co;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BABEL // 2035 Universal Translator</title>
+  <title>Babel — Multilingual Translation & Language Intelligence</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
   <script src="identityClient.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="studio.js" defer></script>
 </head>
 <body>
-  <div class="ambient-bg" aria-hidden="true">
-    <div class="orb orb-cyan"></div>
-    <div class="orb orb-violet"></div>
-    <div class="grid-overlay"></div>
-  </div>
+  <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
 
-  <div class="app-shell">
+  <div class="app-layout">
+    <!-- Left Navigation Sidebar -->
+    <aside id="app-sidebar" class="app-sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <span class="swiss-mark" aria-hidden="true"></span>
+        <span class="brand-wordmark">BABEL</span>
+        <span class="brand-version">2.0</span>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button type="button" class="nav-item active" data-view="translate" aria-current="page">
+          <span class="nav-icon" aria-hidden="true">⇄</span>
+          <span>Translate</span>
+        </button>
+        <button type="button" class="nav-item" data-view="studio">
+          <span class="nav-icon" aria-hidden="true">⊞</span>
+          <span>Template Studio</span>
+        </button>
+        <button type="button" class="nav-item" data-view="history">
+          <span class="nav-icon" aria-hidden="true">◷</span>
+          <span>History</span>
+        </button>
+        <button type="button" class="nav-item" data-view="favorites">
+          <span class="nav-icon" aria-hidden="true">★</span>
+          <span>Favorites</span>
+        </button>
+        <button type="button" class="nav-item" data-view="settings">
+          <span class="nav-icon" aria-hidden="true">⚙</span>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button type="button" id="palette-trigger" class="sidebar-action" title="Open Language Palette (Ctrl+K)">
+          <span>Language Palette</span>
+          <kbd class="kbd">Ctrl+K</kbd>
+        </button>
+        <button type="button" id="theme-toggle-btn" class="sidebar-action" title="Toggle Light / Dark Theme">
+          <span id="theme-toggle-label">Light Mode</span>
+          <span class="kbd">◐</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Stage -->
+    <div class="main-stage">
+      <!-- Mobile Top Bar -->
+      <div class="mobile-bar">
+        <button type="button" id="mobile-menu-btn" class="btn-ghost btn-sm" aria-label="Open Navigation">☰ Menu</button>
+        <span class="brand-wordmark">BABEL</span>
+      </div>
+
+      <div class="app-shell app-view" data-view-panel="translate">
+        <div class="workspace-toolbar">
+          <button type="button" id="active-template-pill" class="template-pill" title="Configure active template">
+            <span class="pill-label">Template</span>
+            <span id="active-template-name" class="pill-name">Babel Neural</span>
+            <span id="active-template-cat" class="pill-cat">Technical</span>
+          </button>
+          <div class="toolbar-actions">
+            <button type="button" id="download-btn" class="btn-ghost btn-sm" title="Download Translation (.txt)">Download</button>
+          </div>
+        </div>
 
     <main class="translator-workspace">
       <section class="translator-grid" aria-label="Universal Translator">
@@ -193,6 +252,217 @@
       </aside>
     </main>
   </div>
+
+  <!-- Template Studio View -->
+  <section class="app-view studio-view hidden" data-view-panel="studio" aria-label="Template Studio">
+    <header class="view-header">
+      <div>
+        <h1 class="view-title">Template Studio</h1>
+        <p class="view-subtitle">Precision translation profiles for technical, editorial, and localized workflows.</p>
+      </div>
+      <div class="view-actions">
+        <input type="file" id="import-templates-input" accept="application/json,.json" hidden />
+        <button type="button" id="import-templates-btn" class="btn-ghost btn-sm">Import JSON</button>
+        <button type="button" id="export-templates-btn" class="btn-ghost btn-sm">Export JSON</button>
+        <button type="button" id="new-template-btn" class="btn-primary btn-sm">+ New Template</button>
+      </div>
+    </header>
+    <div class="studio-controls">
+      <input type="search" id="studio-search" class="search-input" placeholder="Search templates by name, category, or purpose..." aria-label="Search templates" />
+      <div id="studio-category-tabs" class="category-tabs" role="tablist" aria-label="Template Categories"></div>
+    </div>
+    <div id="studio-grid" class="template-grid"></div>
+  </section>
+
+  <!-- History View -->
+  <section class="app-view studio-view hidden" data-view-panel="history" aria-label="Translation History">
+    <header class="view-header">
+      <div>
+        <h1 class="view-title">Translation History</h1>
+        <p class="view-subtitle">Click any entry to reload it into the translation workspace.</p>
+      </div>
+    </header>
+    <div id="studio-history-list" class="studio-history-list"></div>
+  </section>
+
+  <!-- Favorites View -->
+  <section class="app-view studio-view hidden" data-view-panel="favorites" aria-label="Favorite Templates">
+    <header class="view-header">
+      <div>
+        <h1 class="view-title">Favorites</h1>
+        <p class="view-subtitle">Your starred translation templates for quick access.</p>
+      </div>
+    </header>
+    <div id="favorites-grid" class="template-grid"></div>
+  </section>
+
+  <!-- Settings View -->
+  <section class="app-view studio-view hidden" data-view-panel="settings" aria-label="Settings">
+    <header class="view-header">
+      <div>
+        <h1 class="view-title">Settings</h1>
+        <p class="view-subtitle">Appearance, account synchronization, and workspace preferences.</p>
+      </div>
+    </header>
+    <div class="settings-list">
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Appearance Theme</div>
+          <div class="settings-desc">Switch between Charcoal Dark and Swiss Light mode.</div>
+        </div>
+        <select id="settings-theme-select" class="lang-select" aria-label="Theme">
+          <option value="dark">Charcoal Dark</option>
+          <option value="light">Swiss Light</option>
+        </select>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-label">Account &amp; Cloud Sync</div>
+          <div class="settings-desc">Manage profile, local-only mode, and cloud history sync.</div>
+        </div>
+        <button type="button" id="settings-account-btn" class="btn-secondary btn-sm">Open Account</button>
+      </div>
+    </div>
+  </section>
+
+    </div><!-- /.main-stage -->
+  </div><!-- /.app-layout -->
+
+  <!-- Template Configuration Modal -->
+  <div id="config-modal" class="palette-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="config-modal-title">
+    <div class="palette-modal config-modal">
+      <div class="palette-header">
+        <h2 id="config-modal-title" class="modal-title">Configure Template</h2>
+        <button type="button" id="config-modal-close" class="btn-ghost btn-sm">Esc</button>
+      </div>
+      <div class="modal-body-form">
+        <div class="form-grid-2">
+          <label class="field-label">Source Language
+            <select id="cfg-source-lang" class="lang-select">
+              <option value="auto">Auto-Detect</option>
+              <option value="en">English</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="ja">Japanese</option>
+              <option value="zh-CN">Chinese (Simplified)</option>
+              <option value="ar">Arabic</option>
+              <option value="hi">Hindi</option>
+              <option value="te">Telugu</option>
+            </select>
+          </label>
+          <label class="field-label">Target Language
+            <select id="cfg-target-lang" class="lang-select">
+              <option value="en">English</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="ja">Japanese</option>
+              <option value="zh-CN">Chinese (Simplified)</option>
+              <option value="ar">Arabic</option>
+              <option value="hi">Hindi</option>
+              <option value="te">Telugu</option>
+            </select>
+          </label>
+          <label class="field-label">Tone
+            <select id="cfg-tone" class="lang-select">
+              <option value="Neutral">Neutral</option>
+              <option value="Formal">Formal</option>
+              <option value="Casual">Casual</option>
+              <option value="Technical">Technical</option>
+              <option value="Editorial">Editorial</option>
+            </select>
+          </label>
+          <label class="field-label">Formality
+            <select id="cfg-formality" class="lang-select">
+              <option value="Auto">Auto</option>
+              <option value="Formal">Formal</option>
+              <option value="Informal">Informal</option>
+              <option value="Legal/Strict">Legal/Strict</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label">Output Format
+          <select id="cfg-output-format" class="lang-select">
+            <option value="Plain Text">Plain Text</option>
+            <option value="Markdown">Markdown</option>
+            <option value="JSON">JSON</option>
+            <option value="SRT/VTT Subtitles">SRT/VTT Subtitles</option>
+          </select>
+        </label>
+        <div class="toggle-row">
+          <label class="check-label"><input type="checkbox" id="cfg-context" /> Context Awareness</label>
+          <label class="check-label"><input type="checkbox" id="cfg-localization" /> Localization</label>
+          <label class="check-label"><input type="checkbox" id="cfg-terminology" /> Terminology Preservation</label>
+        </div>
+        <label class="field-label">Translation Constraints
+          <textarea id="cfg-constraints" class="translator-textarea modal-textarea" rows="3" placeholder="Define rules or constraints..."></textarea>
+        </label>
+        <div class="modal-footer-actions">
+          <button type="button" id="config-apply-btn" class="btn-primary">Apply &amp; Translate</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Template Builder Modal -->
+  <div id="builder-modal" class="palette-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="builder-modal-title">
+    <div class="palette-modal config-modal">
+      <div class="palette-header">
+        <h2 id="builder-modal-title" class="modal-title">New Custom Template</h2>
+        <button type="button" id="builder-modal-close" class="btn-ghost btn-sm">Esc</button>
+      </div>
+      <div class="modal-body-form">
+        <div class="form-grid-2">
+          <label class="field-label">Template Name
+            <input type="text" id="bld-name" class="glossary-input" placeholder="e.g., Babel Product Spec" />
+          </label>
+          <label class="field-label">Category
+            <select id="bld-category" class="lang-select">
+              <option value="Professional">Professional</option>
+              <option value="Conversational">Conversational</option>
+              <option value="Creative">Creative</option>
+              <option value="Technical">Technical</option>
+              <option value="Localization">Localization</option>
+              <option value="Academic">Academic</option>
+              <option value="Specialized">Specialized</option>
+              <option value="Experimental">Experimental</option>
+            </select>
+          </label>
+          <label class="field-label">Tone
+            <select id="bld-tone" class="lang-select">
+              <option value="Neutral">Neutral</option>
+              <option value="Formal">Formal</option>
+              <option value="Casual">Casual</option>
+              <option value="Technical">Technical</option>
+              <option value="Editorial">Editorial</option>
+            </select>
+          </label>
+          <label class="field-label">Output Format
+            <select id="bld-format" class="lang-select">
+              <option value="Plain Text">Plain Text</option>
+              <option value="Markdown">Markdown</option>
+              <option value="JSON">JSON</option>
+              <option value="SRT/VTT Subtitles">SRT/VTT Subtitles</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label">Description
+          <input type="text" id="bld-desc" class="glossary-input" placeholder="Short description of what this template does" />
+        </label>
+        <label class="field-label">Instructions &amp; Translation Rules
+          <textarea id="bld-constraints" class="translator-textarea modal-textarea" rows="3" placeholder="e.g., Preserve product names and use concise sentences."></textarea>
+        </label>
+        <div class="modal-footer-actions">
+          <button type="button" id="bld-delete-btn" class="btn-ghost btn-sm hidden">Delete</button>
+          <button type="button" id="bld-duplicate-btn" class="btn-secondary btn-sm hidden">Duplicate</button>
+          <button type="button" id="bld-save-btn" class="btn-primary">Save Template</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <!-- Ctrl+K Language Palette Modal -->
   <div id="lang-palette" class="palette-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="palette-title">

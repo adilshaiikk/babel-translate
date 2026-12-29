@@ -1015,4 +1015,12 @@ body {
   .pane {
     min-width: 0;
   }
+
+  .pane-header {
+    flex-wrap: wrap;
+  }
+
+  .translator-textarea {
+    min-height: 160px;
+  }
 }
