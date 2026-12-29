@@ -20,35 +20,6 @@
   </div>
 
   <div class="app-shell">
-    <header class="top-bar glass-panel">
-      <div class="brand">
-        <span class="brand-pulse" aria-hidden="true"></span>
-        <h1 class="brand-title">BABEL</h1>
-        <span class="brand-tag">CLIENT-SIDE TRANSLATOR // v1.3.1</span>
-      </div>
-
-      <div class="header-actions">
-        <button type="button" id="palette-trigger" class="btn-ghost" title="Open Language Palette (Ctrl+K)">
-          <span class="icon">⌘</span>
-          <span>Language Palette</span>
-          <kbd class="kbd">Ctrl+K</kbd>
-        </button>
-        <button type="button" id="account-trigger" class="btn-ghost account-trigger" aria-haspopup="dialog" aria-controls="account-modal" title="Account &amp; Sync">
-          <img id="header-avatar-img" class="header-avatar hidden" alt="" />
-          <span id="account-trigger-label">Account</span>
-        </button>
-      </div>
-    </header>
-
-    <!-- Privacy Notice & Dedicated Status Banner -->
-    <div id="privacy-notice" class="privacy-notice glass-panel" role="note">
-      <strong>Third-Party API Privacy Notice:</strong> Text submitted for translation is sent directly from your browser to external third-party translation services (Google Translate GTX / MyMemory). Do not enter confidential, personal, or sensitive data.
-    </div>
-
-    <div id="status-banner" class="status-banner glass-panel" role="status" aria-live="polite">
-      <span class="status-banner-label">STATUS</span>
-      <span id="status-msg" class="status-banner-msg">Ready.</span>
-    </div>
 
     <main class="translator-workspace">
       <section class="translator-grid" aria-label="Universal Translator">
@@ -218,20 +189,6 @@
         </div>
         <ul id="glossary-list" class="history-list">
           <li class="history-empty">No glossary terms defined yet.</li>
-        </ul>
-      </aside>
-
-      <!-- Translation History Panel -->
-      <aside class="history-panel glass-panel" aria-label="Translation History">
-        <div class="history-header">
-          <h2 class="history-title">TRANSLATION LOG</h2>
-          <div class="history-actions">
-            <button type="button" id="export-history-btn" class="btn-ghost btn-sm">Export JSON</button>
-            <button type="button" id="clear-history-btn" class="btn-ghost btn-sm">Clear</button>
-          </div>
-        </div>
-        <ul id="history-list" class="history-list">
-          <li class="history-empty">No recent translations yet.</li>
         </ul>
       </aside>
     </main>

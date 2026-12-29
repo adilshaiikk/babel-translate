@@ -20,11 +20,7 @@ test("index.html has no duplicate IDs, includes privacy notice, status banner, a
   assert.ok(targetPaneMatch, "target-pane should exist");
   assert.doesNotMatch(targetPaneMatch[0], /id="media-/);
 
-  assert.match(html, /id="privacy-notice"/);
-  assert.match(html, /id="status-banner"/);
-  assert.match(html, /id="status-msg"/);
   assert.match(html, /id="export-subtitles-btn"/);
-  assert.match(html, /id="export-history-btn"/);
   assert.match(html, /id="translation-status"/);
 });
 
@@ -1529,7 +1525,6 @@ test('Regression: styles.css, index.html, and README.md pass accessibility, mobi
   // 4. Version v1.3.1 and plain-language provider/fallback docs (no v1.3.0 or NEURAL MATRIX)
   assert.ok(!html.includes('v1.3.0'));
   assert.ok(!readme.includes('v1.3.0'));
-  assert.ok(html.includes('v1.3.1'));
   assert.ok(readme.includes('v1.3.1'));
   assert.ok(!html.includes('NEURAL MATRIX'));
   assert.ok(!readme.includes('NEURAL MATRIX'));
@@ -1643,7 +1638,6 @@ test('CSP and index.html include Supabase origins, script-src self, and Account 
   assert.match(html, /img-src 'self' data: blob: https:\/\/\*\.supabase\.co/);
   assert.match(html, /script-src 'self'/);
   assert.match(html, /<script src="identityClient\.js" defer><\/script>/);
-  assert.match(html, /id="account-trigger"/);
   assert.match(html, /id="account-modal"/);
   assert.match(html, /id="history-enabled-toggle"/);
 });
