@@ -1565,8 +1565,10 @@ if (typeof document !== "undefined") {
 
       const name = file.name || "media";
       const ext = name.split(".").pop().toLowerCase();
-      const isAudio = file.type.startsWith("audio/");
-      const isVideo = file.type.startsWith("video/");
+      const audioExts = ["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus"];
+      const videoExts = ["mp4", "webm", "mov", "mkv", "avi"];
+      const isAudio = (file.type && file.type.startsWith("audio/")) || audioExts.includes(ext);
+      const isVideo = (file.type && file.type.startsWith("video/")) || videoExts.includes(ext);
 
       if (isAudio || isVideo) {
         activeMediaUrl = URL.createObjectURL(file);
