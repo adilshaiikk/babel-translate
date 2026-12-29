@@ -13,6 +13,7 @@ Welcome to the documentation for **Babel Translate (`v1.3.1`)**.
 | [Voice Features](voice-features.md) | `SpeechRecognition` and `speechSynthesis` requirements, permissions, browser compatibility, isolated `Voice` error handling, privacy, and headless testing limitations. |
 | [Architecture](architecture.md) | Code structure (`index.html`, `app.js`, `styles.css`), Content Security Policy, `localStorage` keys, and exported testable functions. |
 | [Deployment](deployment.md) | Running locally, deploying static files (including GitHub Pages), and GitHub Actions CI checks. |
+| [Phase 4 Production Readiness](phase4-production-readiness.md) | Unified Identity architecture, auth, CSP/GitHub Pages setup, schema, security, privacy (disabled history RLS + external MT providers), migration, export, account deletion, backup/DR, SMTP limits, monitoring, local dev, troubleshooting, and operational runbook. |
 | [Troubleshooting](troubleshooting.md) | Diagnosing provider errors, `REJECT`/`WARN` messages, subtitle parse failures, glossary issues, and voice/TTS problems. |
 
 ## Project Root Files

@@ -361,8 +361,12 @@
           <div id="account-migration-section" class="migration-card hidden">
             <div class="migration-title">LOCAL DATA MIGRATION</div>
             <p id="migration-preview-text" class="migration-desc"></p>
+            <label class="checkbox-row">
+              <input type="checkbox" id="migrate-consent-checkbox" />
+              <span>I consent to uploading my local glossary terms (and translation history, if history saving is enabled) to my cloud account. Local data stays intact if migration fails.</span>
+            </label>
             <div class="migration-actions">
-              <button type="button" id="migrate-start-btn" class="btn-ghost btn-sm">Migrate Local Data to Cloud</button>
+              <button type="button" id="migrate-start-btn" class="btn-ghost btn-sm" disabled>Migrate Local Data to Cloud</button>
             </div>
             <p id="migration-status" class="migration-status" role="status" aria-live="polite"></p>
           </div>

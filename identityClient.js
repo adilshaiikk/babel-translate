@@ -544,6 +544,12 @@
       });
       const payload = await parseJsonSafe(res);
       if (!res.ok) {
+        if (res.status === 429) {
+          const err = new Error("Email rate limit exceeded. Please wait before trying to register again.");
+          err.status = 429;
+          err.retryable = true;
+          throw err;
+        }
         throw new Error((payload && (payload.msg || payload.error_description || payload.message)) || `Sign up failed (${res.status})`);
       }
       if (payload && payload.access_token) {
@@ -579,6 +585,12 @@
       });
       if (!res.ok) {
         const payload = await parseJsonSafe(res);
+        if (res.status === 429) {
+          const err = new Error("Email rate limit exceeded. Please wait before requesting another password reset email.");
+          err.status = 429;
+          err.retryable = true;
+          throw err;
+        }
         throw new Error((payload && (payload.msg || payload.message)) || `Password reset failed (${res.status})`);
       }
       return { ok: true };
@@ -642,45 +654,6 @@
         throw new Error((payload && (payload.msg || payload.message)) || `Resend failed (${res.status})`);
       }
       return { ok: true };
-    }
-
-    async function updatePassword(newPassword) {
-      assertConfigured();
-      const res = await apiFetch(
-        "/auth/v1/user",
-        {
-          method: "PUT",
-          body: JSON.stringify({ password: String(newPassword || "") })
-        },
-        { auth: true }
-      );
-      const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error((data && (data.msg || data.message)) || `Password update failed (${res.status})`);
-      }
-      if (currentSession && data) {
-        saveSession({ ...currentSession, user: data }, rememberMeState);
-      }
-      return data;
-    }
-
-    async function updateEmail(newEmail, { emailRedirectTo } = {}) {
-      assertConfigured();
-      const body = { email: String(newEmail || "").trim() };
-      if (emailRedirectTo) body.email_redirect_to = emailRedirectTo;
-      const res = await apiFetch(
-        "/auth/v1/user",
-        {
-          method: "PUT",
-          body: JSON.stringify(body)
-        },
-        { auth: true }
-      );
-      const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error((data && (data.msg || data.message)) || `Email update failed (${res.status})`);
-      }
-      return data;
     }
 
     async function signOut(scope = "local") {

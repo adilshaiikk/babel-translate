@@ -2016,3 +2016,335 @@ test('Phase 3 identity hardening: resendConfirmation 429, updatePassword/updateE
   assert.match(html, /id="account-export-btn"/);
   assert.match(html, /id="account-delete-btn"/);
 });
+
+test('Phase 4 regression: expired session, refresh failure (401 & network), 429 email limits, and Supabase 503 outage', async () => {
+  const ss = makeMemoryStorage();
+  const ls = makeMemoryStorage();
+  const events = [];
+
+  // 1. Expired session whose refresh hits HTTP 401 -> EXPIRED & cleared
+  ss.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify({
+    access_token: 'expired-tok',
+    refresh_token: 'bad-ref',
+    expires_at: 10,
+    user: { id: 'u1', email: 'u1@example.com' }
+  }));
+  const client401 = identity.createIdentityClient({
+    config: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon-key' },
+    storageSession: ss,
+    storageLocal: ls,
+    nowFn: () => 1000,
+    fetchImpl: async (url) => {
+      if (url.includes('grant_type=refresh_token')) {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'invalid_grant' }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
+  });
+  client401.onAuthStateChange((ev) => events.push(ev));
+  assert.equal(await client401.restoreSession(), null);
+  assert.ok(events.includes('EXPIRED'));
+  assert.equal(ss.getItem(identity.SESSION_STORAGE_KEY), null);
+  client401.destroy();
+
+  // 2. Expired session whose refresh throws a network error -> EXPIRED & cleared cleanly
+  const ssNet = makeMemoryStorage();
+  const eventsNet = [];
+  ssNet.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify({
+    access_token: 'expired-tok-2',
+    refresh_token: 'ref-2',
+    expires_at: 10,
+    user: { id: 'u2', email: 'u2@example.com' }
+  }));
+  const clientNetRefresh = identity.createIdentityClient({
+    config: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon-key' },
+    storageSession: ssNet,
+    storageLocal: makeMemoryStorage(),
+    nowFn: () => 1000,
+    fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
+  });
+  clientNetRefresh.onAuthStateChange((ev) => eventsNet.push(ev));
+  assert.equal(await clientNetRefresh.restoreSession(), null);
+  assert.ok(eventsNet.includes('EXPIRED'));
+  assert.equal(ssNet.getItem(identity.SESSION_STORAGE_KEY), null);
+  clientNetRefresh.destroy();
+
+  // 3. HTTP 429 rate-limit handling across signUp, resetPasswordForEmail, and resendConfirmation
+  const client429 = identity.createIdentityClient({
+    config: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon-key' },
+    storageSession: makeMemoryStorage(),
+    storageLocal: makeMemoryStorage(),
+    fetchImpl: async () => ({ ok: false, status: 429, text: async () => JSON.stringify({ msg: 'rate limit' }) })
+  });
+  await assert.rejects(
+    () => client429.signUp({ email: 'a@example.com', password: 'password123' }),
+    (e) => e.status === 429 && e.retryable === true && /rate limit/i.test(e.message)
+  );
+  await assert.rejects(
+    () => client429.resetPasswordForEmail('a@example.com'),
+    (e) => e.status === 429 && e.retryable === true && /rate limit/i.test(e.message)
+  );
+  await assert.rejects(
+    () => client429.resendConfirmation('a@example.com'),
+    (e) => e.status === 429 && e.retryable === true && /rate limit/i.test(e.message)
+  );
+  client429.destroy();
+
+  // 4. Network failure & Supabase 503 outage handling (auth + profile + deleteAccount preserves session)
+  const ssOutage = makeMemoryStorage();
+  ssOutage.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify({
+    access_token: 'valid-tok',
+    refresh_token: 'valid-ref',
+    expires_at: 99999,
+    user: { id: 'u3', email: 'u3@example.com' }
+  }));
+  let outageMode = 'network';
+  const clientOutage = identity.createIdentityClient({
+    config: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon-key' },
+    storageSession: ssOutage,
+    storageLocal: makeMemoryStorage(),
+    nowFn: () => 1000,
+    fetchImpl: async (url, init) => {
+      if (outageMode === 'network') throw new TypeError('NetworkError when attempting to fetch resource');
+      if (url.includes('/storage/v1/object/list/avatars')) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      if (url.includes('/rest/v1/profiles') && init.method === 'PATCH') {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      return { ok: false, status: 503, text: async () => JSON.stringify({ message: 'Service Unavailable' }) };
+    }
+  });
+  await clientOutage.restoreSession();
+  await assert.rejects(() => clientOutage.getProfile(), /NetworkError/);
+
+  outageMode = '503';
+  await assert.rejects(() => clientOutage.getProfile(), /Service Unavailable/);
+  await assert.rejects(() => clientOutage.listGlossaryTerms(), /Service Unavailable/);
+  await assert.rejects(() => clientOutage.migrateLocalBatch({ glossary: [{ source: 'A', target: 'B' }] }), /Service Unavailable/);
+  await assert.rejects(
+    () => clientOutage.deleteAccount(),
+    (e) => e.retryable === true && /Service Unavailable/.test(e.message)
+  );
+  // Session MUST remain intact when deleteAccount fails with 503 so user can retry
+  assert.ok(clientOutage.getSession());
+  assert.ok(ssOutage.getItem(identity.SESSION_STORAGE_KEY));
+  clientOutage.destroy();
+
+  // 5. Translator handles pure network rejection gracefully as unavailable
+  const offlineTranslator = app.createTranslator({
+    maxRetries: 0,
+    fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
+  });
+  const trRes = await offlineTranslator.translate({ text: 'hello quantum world', src: 'en', tgt: 'es' });
+  assert.equal(trRes.status, 'unavailable');
+  assert.equal(trRes.text, '');
+});
+
+test('Phase 4 regression: local-only zero-network mode, explicit migration consent, history-disabled migration, and export error handling', async () => {
+  // 1. config.example.js exists, sets __NVM_IDENTITY_CONFIG__, contains no real secrets, and is NOT loaded by index.html
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const cfgExample = fs.readFileSync(path.join(root, 'config.example.js'), 'utf8');
+  assert.doesNotMatch(html, /config\.example\.js/);
+  assert.match(cfgExample, /__NVM_IDENTITY_CONFIG__/);
+  assert.match(cfgExample, /YOUR_PROJECT_REF\.supabase\.co/);
+  assert.match(cfgExample, /YOUR_PUBLIC_ANON_KEY/);
+  assert.doesNotMatch(cfgExample, /eyJ[A-Za-z0-9_-]{10,}\./);
+
+  // 2. Unconfigured identityClient makes zero network calls
+  let netCalls = 0;
+  const localOnlyClient = identity.createIdentityClient({
+    config: { supabaseUrl: '', supabaseAnonKey: '' },
+    storageSession: makeMemoryStorage(),
+    storageLocal: makeMemoryStorage(),
+    fetchImpl: async () => {
+      netCalls += 1;
+      throw new Error('Should not make network calls in local-only mode');
+    }
+  });
+  assert.equal(localOnlyClient.isConfigured(), false);
+  assert.equal(await localOnlyClient.restoreSession(), null);
+  await assert.rejects(() => localOnlyClient.signInWithPassword({ email: 'a@b.com', password: 'secret' }), /local-only mode/);
+  assert.equal(netCalls, 0);
+  localOnlyClient.destroy();
+
+  // 3. DOM test: local-only UI shows Local Mode & unconfigured note with zero network calls
+  const makeDomHarness = ({ winConfig = null, seededSession = null, seededGlossary = null, seededHistory = null, historyEnabledPref = null, fetchHandler = null } = {}) => {
+    const elements = new Map();
+    const createdLinks = [];
+    const makeEl = (id) => {
+      const classes = new Set();
+      const attrs = new Map();
+      const listeners = new Map();
+      return {
+        id,
+        value: '',
+        checked: id === 'history-enabled-toggle',
+        disabled: id === 'migrate-start-btn',
+        textContent: '',
+        innerHTML: '',
+        options: [],
+        classList: {
+          add: (...cls) => cls.forEach((c) => classes.add(c)),
+          remove: (...cls) => cls.forEach((c) => classes.delete(c)),
+          toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        getAttribute: (k) => attrs.get(k) || null,
+        addEventListener: (ev, fn) => {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        appendChild: () => {},
+        click: () => { createdLinks.push({ id }); },
+        remove: () => {},
+        dispatch: async (ev, payload = {}) => {
+          for (const fn of listeners.get(ev) || []) {
+            await fn({ target: elements.get(id), preventDefault: () => {}, ...payload });
+          }
+        }
+      };
+    };
+
+    for (const id of [
+      'source-lang', 'target-lang', 'source-text', 'target-text', 'detected-lang',
+      'char-count', 'status-banner', 'status-msg', 'provider-badge', 'translation-status',
+      'latency-badge', 'history-list', 'glossary-list', 'history-enabled-toggle',
+      'account-trigger', 'account-trigger-label', 'account-modal', 'account-status-msg',
+      'account-unconfigured-note', 'account-auth-section', 'account-profile-section',
+      'account-migration-section', 'migration-preview-text', 'migrate-consent-checkbox',
+      'migrate-start-btn', 'migration-status', 'account-export-btn', 'account-delete-btn'
+    ]) {
+      elements.set(id, makeEl(id));
+    }
+    elements.get('source-lang').appendChild = (frag) => elements.get('source-lang').options.push(...(frag.children || []));
+    elements.get('target-lang').appendChild = (frag) => elements.get('target-lang').options.push(...(frag.children || []));
+
+    const localStore = makeMemoryStorage();
+    const sessionStore = makeMemoryStorage();
+    if (seededSession) sessionStore.setItem(identity.SESSION_STORAGE_KEY, JSON.stringify(seededSession));
+    if (seededGlossary) localStore.setItem('babel_translate_glossary_v1', JSON.stringify(seededGlossary));
+    if (seededHistory) localStore.setItem('babel_translate_history_v1', JSON.stringify(seededHistory));
+    if (historyEnabledPref !== null) localStore.setItem('babel_translate_history_enabled_v1', String(historyEnabledPref));
+
+    const docListeners = new Map();
+    const exportedBlobs = [];
+    const mockDocument = {
+      getElementById: (id) => elements.get(id) || null,
+      createDocumentFragment: () => ({ children: [], appendChild(n) { this.children.push(n); } }),
+      createElement: () => makeEl('dyn'),
+      body: { appendChild: () => {} },
+      addEventListener: (ev, fn) => {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      }
+    };
+
+    const sandbox = {
+      document: mockDocument,
+      window: {
+        ...(winConfig ? { __NVM_IDENTITY_CONFIG__: winConfig } : {}),
+        localStorage: localStore,
+        sessionStorage: sessionStore,
+        confirm: () => true
+      },
+      localStorage: localStore,
+      sessionStorage: sessionStore,
+      Option: function (text, value) { return { text, value }; },
+      Blob: class MockBlob {
+        constructor(parts) {
+          this.text = async () => parts.join('');
+          exportedBlobs.push(parts.join(''));
+        }
+      },
+      URL: {
+        createObjectURL: () => 'blob:mock-export',
+        revokeObjectURL: () => {}
+      },
+      Headers,
+      URLSearchParams,
+      TextEncoder,
+      crypto: globalThis.crypto,
+      AbortController,
+      performance,
+      setTimeout,
+      clearTimeout,
+      console,
+      fetch: fetchHandler || (async () => { throw new Error('Unexpected fetch'); })
+    };
+
+    vm.runInNewContext(fs.readFileSync(path.join(root, 'identityClient.js'), 'utf8'), sandbox);
+    vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), sandbox);
+    for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+    return { elements, localStore, sessionStore, exportedBlobs };
+  };
+
+  let localDomFetches = 0;
+  const localHarness = makeDomHarness({
+    winConfig: null,
+    fetchHandler: async () => { localDomFetches += 1; throw new Error('no fetch'); }
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(localDomFetches, 0);
+  assert.equal(localHarness.elements.get('account-trigger-label').textContent, 'Local Mode');
+  assert.equal(localHarness.elements.get('account-unconfigured-note').classList.contains('hidden'), false);
+  assert.equal(localHarness.elements.get('account-auth-section').classList.contains('hidden'), true);
+
+  // 4. Explicit migration consent checkbox + historyEnabled=false skips history + export catches profile error
+  const rpcBodies = [];
+  const authHarness = makeDomHarness({
+    winConfig: { supabaseUrl: 'https://demo.supabase.co', supabaseAnonKey: 'anon' },
+    seededSession: {
+      access_token: 'tok',
+      refresh_token: 'ref',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      user: { id: 'uid-mig', email: 'mig@example.com' }
+    },
+    seededGlossary: [{ source: 'Acme', target: 'Acme' }],
+    seededHistory: [{ src: 'en', tgt: 'es', source: 'Secret', target: 'Secreto' }],
+    historyEnabledPref: 'false',
+    fetchHandler: async (url, init = {}) => {
+      if (url.includes('/rest/v1/rpc/migrate_local_batch')) {
+        rpcBodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, migrated: 1 }) };
+      }
+      if (url.includes('/rest/v1/profiles')) {
+        return { ok: false, status: 503, text: async () => JSON.stringify({ message: 'profile backend down' }) };
+      }
+      if (url.includes('user_preferences')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([{ user_id: 'uid-mig', babel_history_enabled: false }]) };
+      }
+      return { ok: true, status: 200, text: async () => '[]' };
+    }
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const migrateBtn = authHarness.elements.get('migrate-start-btn');
+  const consentBox = authHarness.elements.get('migrate-consent-checkbox');
+  assert.equal(migrateBtn.disabled, true);
+  assert.match(authHarness.elements.get('migration-preview-text').textContent, /0 translation history items/);
+
+  // Clicking without consent must not invoke RPC
+  await migrateBtn.dispatch('click');
+  assert.equal(rpcBodies.length, 0);
+
+  // Checking consent enables button; migration sends glossary only (history skipped because disabled)
+  consentBox.checked = true;
+  await consentBox.dispatch('change');
+  assert.equal(migrateBtn.disabled, false);
+  await migrateBtn.dispatch('click');
+  assert.equal(rpcBodies.length, 1);
+  assert.equal(rpcBodies[0].p_payload.glossary.length, 1);
+  assert.equal(rpcBodies[0].p_payload.history.length, 0);
+
+  // Export catches profile 503 error, still exports local JSON with profileWarning, shows error banner
+  await authHarness.elements.get('account-export-btn').dispatch('click');
+  assert.equal(authHarness.exportedBlobs.length, 1);
+  const exportedJson = JSON.parse(authHarness.exportedBlobs[0]);
+  assert.equal(exportedJson.product, 'babel-translate');
+  assert.equal(exportedJson.profile, null);
+  assert.match(exportedJson.profileWarning, /profile backend down/);
+  assert.equal(authHarness.elements.get('account-status-msg').classList.contains('is-error'), true);
+});
